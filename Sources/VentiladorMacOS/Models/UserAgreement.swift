@@ -10,7 +10,7 @@ struct AgreementSection: Identifiable, Sendable {
 }
 
 enum UserAgreement {
-    static let version = "2026.08.1"
+    static let version = "2026.08.2"
     static let effectiveDate = "8 de agosto de 2026"
 
     static let sections: [AgreementSection] = [
@@ -32,7 +32,7 @@ enum UserAgreement {
         AgreementSection(
             id: 4,
             title: "Componente privilegiado",
-            body: "El monitoreo no requiere privilegios. Para escribir RPM, la aplicación registra mediante SMAppService un daemon mínimo administrado por launchd. La comunicación usa XPC privilegiado y el daemon valida la identidad de firma del proceso conectado, su identificador, Team ID y usuario antes de aceptar comandos. También valida índices y rangos físicos y dispone de un watchdog que restaura Automático si pierde contacto con la aplicación. No guarda contraseñas, no usa secretos compartidos y no solicita ni utiliza el llavero de inicio de sesión. Puede eliminar el servicio desde Ajustes y continuar en modo de solo monitoreo."
+            body: "El monitoreo no requiere privilegios. Para escribir RPM, la aplicación registra mediante SMAppService un daemon mínimo administrado por launchd. La comunicación usa XPC privilegiado y el daemon valida la identidad de firma del proceso conectado, su identificador, Team ID, ruta, CDHash y usuario antes de aceptar comandos. También valida índices y rangos físicos y dispone de un watchdog que restaura Automático si pierde contacto con la aplicación. No guarda contraseñas, no usa secretos compartidos y no solicita ni utiliza el llavero de inicio de sesión. Puede eliminar el servicio desde Ajustes y continuar en modo de solo monitoreo."
         ),
         AgreementSection(
             id: 5,
@@ -42,7 +42,7 @@ enum UserAgreement {
         AgreementSection(
             id: 6,
             title: "Privacidad y datos",
-            body: "La aplicación no envía telemetría ni vende datos. Las comprobaciones de actualización, cuando el usuario las habilita o solicita, descargan únicamente un manifiesto firmado y el instalador desde el canal configurado. El historial térmico, perfiles, reglas y modelo predictivo se guardan localmente en Application Support. Pueden incluir identificadores y nombres de aplicaciones vigiladas y métricas térmicas agregadas. No se registran documentos, contenido de ventanas, teclas, audio, cámara ni navegación."
+            body: "La aplicación no envía telemetría ni vende datos. Las comprobaciones de actualización, cuando el usuario las habilita o solicita, descargan únicamente un manifiesto firmado y el instalador desde el canal configurado. Cuando el monitoreo consciente de apps está activo, procesa localmente las aplicaciones en ejecución para detectar carga de CPU y puede guardar perfiles de las sesiones demandantes; esta función puede desactivarse desde Ajustes. El historial térmico, perfiles, reglas y modelo predictivo se guardan localmente en Application Support y pueden incluir identificadores, nombres de aplicaciones y métricas térmicas agregadas. No se registran documentos, contenido de ventanas, teclas, audio, cámara ni navegación."
         ),
         AgreementSection(
             id: 7,

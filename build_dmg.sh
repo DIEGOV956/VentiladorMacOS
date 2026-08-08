@@ -1,11 +1,11 @@
 #!/bin/bash
-# Reproducible macOS 26–27 package. Public builds fail closed unless every
+# macOS 26–27 package. Developer ID builds fail closed unless every
 # signing, notarization, and signed-update input is present.
 
 set -euo pipefail
 
-APP_VERSION="${APP_VERSION:-3.2.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-320}"
+APP_VERSION="${APP_VERSION:-3.2.1}"
+BUILD_NUMBER="${BUILD_NUMBER:-321}"
 PUBLIC_RELEASE="${PUBLIC_RELEASE:-0}"
 BUNDLE_ID="${BUNDLE_ID:-com.teamstat.VentiladorMacOS}"
 HELPER_NAME="${BUNDLE_ID}.helper"

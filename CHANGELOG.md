@@ -1,5 +1,15 @@
 # Cambios
 
+## 3.2.1 — 8 de agosto de 2026
+
+- Refuerza el helper privilegiado: el cliente XPC debe coincidir en firma, identificador, Team ID, ruta, CDHash y usuario de la sesión gráfica.
+- La restauración a Automático solo se acepta después de verificar por lectura que ningún modo manual conocido continúa activo.
+- Conserva y reintenta recuperaciones automáticas fallidas tras reinicios, desconexiones y cambios entre corriente y batería.
+- Mueve el análisis de procesos fuera del hilo principal, limita el trabajo por ciclo y detiene nuevas lecturas SMC cuando se cancela un sondeo.
+- Separa visualmente las tarjetas Batería y Ambiente del mapa físico en todos los tamaños de ventana.
+- Documenta compatibilidad con MacBook Neo y su chip A18 Pro, junto con los Mac de la serie M.
+- Aclara el funcionamiento local del monitoreo de aplicaciones y la política pública de Community Builds sin notarización.
+
 ## 3.2.0 — 8 de agosto de 2026
 
 - Al cambiar entre corriente y batería, devuelve inmediatamente todos los ventiladores a Automático y suspende durante cinco segundos los sondeos y escrituras SMC.

@@ -446,9 +446,21 @@ final class ProcessMonitorService: ObservableObject {
         }
     }
 
-    private struct CPUSample {
+    private struct CPUSample: Sendable {
         let totalTicks: UInt64
         let timestamp: Date
+    }
+
+    private struct AppProcessDescriptor: Sendable {
+        let processID: pid_t
+        let bundleID: String?
+        let localizedName: String?
+    }
+
+    private struct ProcessSampleResult: Sendable {
+        let samples: [pid_t: CPUSample]
+        let smoothedCPUUsage: [String: Double]
+        let contributors: [ThermalContributor]
     }
 
     private var cancellables = Set<AnyCancellable>()
@@ -457,6 +469,7 @@ final class ProcessMonitorService: ObservableObject {
     private var latestContributors: [ThermalContributor] = []
     private var smoothedCPUUsage: [String: Double] = [:]
     private var heavyProcessIDs = Set<Int32>()
+    private var samplingTask: Task<Void, Never>?
 
     static let defaultHeavyBundleIDs: [String: String] = [
         "com.apple.FinalCut":                    "Final Cut Pro",
@@ -507,7 +520,7 @@ final class ProcessMonitorService: ObservableObject {
         "com.mathworks.matlab":                  "MATLAB",
     ]
 
-    init() {
+    init(automaticallyStarts: Bool = true) {
         self.isEnabled = UserDefaults.standard.object(forKey: "appAwareEnabled") as? Bool ?? true
         var apps = Self.defaultHeavyBundleIDs
         if let data = UserDefaults.standard.data(forKey: "customWatchedApps"),
@@ -517,7 +530,7 @@ final class ProcessMonitorService: ObservableObject {
             }
         }
         self.watchedBundleIDs = apps
-        if isEnabled { startMonitoring() }
+        if isEnabled && automaticallyStarts { startMonitoring() }
     }
 
     func startMonitoring() {
@@ -542,36 +555,74 @@ final class ProcessMonitorService: ObservableObject {
 
     func stopMonitoring() {
         cancellables.removeAll()
+        samplingTask?.cancel()
+        samplingTask = nil
         previousCPUSamples.removeAll()
         smoothedCPUUsage.removeAll()
         heavyProcessIDs.removeAll()
     }
 
     private func sampleProcessUsage() {
+        guard samplingTask == nil else { return }
         let now = Date()
         let ownPID = ProcessInfo.processInfo.processIdentifier
-        let running = NSWorkspace.shared.runningApplications.filter {
-            $0.isFinishedLaunching &&
-                !$0.isTerminated &&
-                $0.processIdentifier != ownPID
+        let running = NSWorkspace.shared.runningApplications.compactMap { app -> AppProcessDescriptor? in
+            guard app.isFinishedLaunching,
+                  !app.isTerminated,
+                  app.processIdentifier != ownPID else { return nil }
+            return AppProcessDescriptor(
+                processID: app.processIdentifier,
+                bundleID: app.bundleIdentifier,
+                localizedName: app.localizedName
+            )
         }
+        let previousSamples = previousCPUSamples
+        let previousSmoothedUsage = smoothedCPUUsage
+        let watchedApps = watchedBundleIDs
 
+        samplingTask = Task { @MainActor [weak self] in
+            let result = await Task.detached(priority: .utility) {
+                Self.computeProcessSample(
+                    applications: running,
+                    now: now,
+                    previousSamples: previousSamples,
+                    previousSmoothedUsage: previousSmoothedUsage,
+                    watchedApps: watchedApps
+                )
+            }.value
+            guard !Task.isCancelled, let self else { return }
+            self.samplingTask = nil
+            self.applyProcessSample(result)
+        }
+    }
+
+    nonisolated private static func computeProcessSample(
+        applications: [AppProcessDescriptor],
+        now: Date,
+        previousSamples: [pid_t: CPUSample],
+        previousSmoothedUsage: [String: Double],
+        watchedApps: [String: String]
+    ) -> ProcessSampleResult {
+        let maximumTotalProcesses = 2_048
+        let maximumProcessesPerApp = 256
         var nextSamples: [pid_t: CPUSample] = [:]
         var nextSmoothedCPUUsage: [String: Double] = [:]
         var assignedPIDs = Set<pid_t>()
         var contributors: [ThermalContributor] = []
 
-        for app in running {
-            let rootPID = app.processIdentifier
-            let processTree = Self.processTree(rootPID: rootPID)
+        for app in applications {
+            guard assignedPIDs.count < maximumTotalProcesses,
+                  !assignedPIDs.contains(app.processID) else { continue }
+            let remainingBudget = maximumTotalProcesses - assignedPIDs.count
+            let processTree = processTree(
+                rootPID: app.processID,
+                maximumCount: min(maximumProcessesPerApp, remainingBudget)
+            )
             var cpuFraction = 0.0
 
             for pid in processTree where assignedPIDs.insert(pid).inserted {
-                guard let currentTotal = Self.cumulativeCPUTimeTicks(for: pid) else {
-                    continue
-                }
-
-                if let previous = previousCPUSamples[pid] {
+                guard let currentTotal = cumulativeCPUTimeTicks(for: pid) else { continue }
+                if let previous = previousSamples[pid] {
                     cpuFraction += ProcessCPUUsagePolicy.fraction(
                         previousTicks: previous.totalTicks,
                         currentTicks: currentTotal,
@@ -581,32 +632,36 @@ final class ProcessMonitorService: ObservableObject {
                 nextSamples[pid] = CPUSample(totalTicks: currentTotal, timestamp: now)
             }
 
-            let bundleID = app.bundleIdentifier
-            let smoothingKey = bundleID ?? "pid:\(rootPID)"
+            let smoothingKey = app.bundleID ?? "pid:\(app.processID)"
             let stableCPUFraction = ProcessCPUUsagePolicy.smoothed(
-                previous: smoothedCPUUsage[smoothingKey],
+                previous: previousSmoothedUsage[smoothingKey],
                 measurement: cpuFraction
             )
             nextSmoothedCPUUsage[smoothingKey] = stableCPUFraction
+            guard stableCPUFraction >= ProcessCPUUsagePolicy.visibleContributorThreshold else { continue }
 
-            guard stableCPUFraction >= ProcessCPUUsagePolicy.visibleContributorThreshold else {
-                continue
-            }
-
-            let name = bundleID.flatMap { watchedBundleIDs[$0] }
-                ?? app.localizedName
-                ?? bundleID
-                ?? "PID \(rootPID)"
             contributors.append(ThermalContributor(
-                processID: rootPID,
-                bundleID: bundleID,
-                name: name,
+                processID: app.processID,
+                bundleID: app.bundleID,
+                name: app.bundleID.flatMap { watchedApps[$0] }
+                    ?? app.localizedName
+                    ?? app.bundleID
+                    ?? "PID \(app.processID)",
                 cpuFraction: stableCPUFraction
             ))
         }
 
-        previousCPUSamples = nextSamples
-        smoothedCPUUsage = nextSmoothedCPUUsage
+        return ProcessSampleResult(
+            samples: nextSamples,
+            smoothedCPUUsage: nextSmoothedCPUUsage,
+            contributors: contributors
+        )
+    }
+
+    private func applyProcessSample(_ result: ProcessSampleResult) {
+        previousCPUSamples = result.samples
+        smoothedCPUUsage = result.smoothedCPUUsage
+        var contributors = result.contributors
         contributors.sort { lhs, rhs in
             if lhs.cpuFraction == rhs.cpuFraction {
                 return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
@@ -670,12 +725,12 @@ final class ProcessMonitorService: ObservableObject {
         }
     }
 
-    nonisolated private static func processTree(rootPID: pid_t) -> [pid_t] {
+    nonisolated private static func processTree(rootPID: pid_t, maximumCount: Int) -> [pid_t] {
         var result: [pid_t] = []
         var queue = [rootPID]
         var visited = Set<pid_t>()
 
-        while let pid = queue.popLast(), result.count < 512 {
+        while let pid = queue.popLast(), result.count < maximumCount {
             guard pid > 0, visited.insert(pid).inserted else { continue }
             result.append(pid)
             queue.append(contentsOf: childProcessIDs(of: pid))

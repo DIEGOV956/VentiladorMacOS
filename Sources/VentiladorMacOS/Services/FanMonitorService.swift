@@ -60,7 +60,11 @@ private actor SMCReadService {
     func readSystemState(fanIndices: [Int], sensorIds: [String]) -> MonitoredSMCState {
         let interval = AppLogger.smcSignposter.beginInterval("SMCReadBatch")
         defer { AppLogger.smcSignposter.endInterval("SMCReadBatch", interval) }
-        let state = kit.readSystemState(fanIndices: fanIndices, sensorIds: sensorIds)
+        let state = kit.readSystemState(
+            fanIndices: fanIndices,
+            sensorIds: sensorIds,
+            shouldContinue: { !Task.isCancelled }
+        )
         return MonitoredSMCState(
             fanRPMs: state.fanRPMs,
             sensorTemps: state.sensorTemps,
@@ -111,7 +115,7 @@ final class FanMonitorService: ObservableObject {
     @Published private(set) var pendingFanControls: Set<Int> = []
     @Published private(set) var isPowerTransitionSafetyActive = false
     @Published var controlErrorMessage: String?
-    @Published private(set) var hasAcceptedCurrentAgreement = UserAgreementStore.hasAcceptedCurrent
+    @Published private(set) var hasAcceptedCurrentAgreement: Bool
     @Published var isDashboardVisible = false {
         didSet {
             processMonitor.isPresentationActive = isDashboardVisible
@@ -130,7 +134,7 @@ final class FanMonitorService: ObservableObject {
     private var helperRemovedObserver: AnyCancellable?
 
     // Sub-services for advanced awareness
-    let processMonitor = ProcessMonitorService()
+    let processMonitor: ProcessMonitorService
     let powerState = PowerStateService()
     let learningEngine = AdaptiveLearningEngine()
     let forecast = ThermalForecastService()
@@ -212,6 +216,8 @@ final class FanMonitorService: ObservableObject {
 
     init(previewMode: Bool = false) {
         self.previewMode = previewMode
+        self.processMonitor = ProcessMonitorService(automaticallyStarts: !previewMode)
+        self.hasAcceptedCurrentAgreement = previewMode || UserAgreementStore.hasAcceptedCurrent
         self.selectedMenuBarSensorId = UserDefaults.standard.string(forKey: "selectedMenuBarSensorId") ?? ""
         self.equipmentTypeOverride = UserDefaults.standard.string(forKey: "equipmentTypeOverride") ?? "auto"
         let savedPreference = UserDefaults.standard.object(forKey: "coolingPreference") as? Double ?? 0.5

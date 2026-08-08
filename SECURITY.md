@@ -15,7 +15,7 @@
 
 ## Distribución
 
-Las versiones públicas deben firmar app, helper y DMG con la misma identidad Developer ID, Hardened Runtime y timestamp, y deben notarizar y grapar el DMG. Los paquetes ad-hoc son exclusivamente para desarrollo local. La actualización usa un manifiesto firmado y vuelve a verificar firma, versión y hash antes de ofrecer un instalador.
+La **Community Build** pública usa Hardened Runtime y firma ad-hoc, no contiene secretos del desarrollador y no está validada ni notarizada por Apple. Requiere aprobación manual de Gatekeeper y debe distribuirse únicamente con un SHA-256 publicado. Si el proyecto incorpora en el futuro un canal Developer ID, app, helper y DMG deberán usar la misma identidad, timestamp, notarización y stapling; ese canal también habilitará el manifiesto firmado y la verificación de firma, versión y hash antes de ofrecer un instalador.
 
 ## Riesgo residual
 

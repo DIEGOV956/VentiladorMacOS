@@ -157,6 +157,19 @@ public struct SensorData: Sendable {
     public let value: Double
 }
 
+/// A reset is successful only when firmware read-back proves that no known
+/// manual-control mechanism still owns the fan.
+public enum FanAutomaticStatePolicy {
+    public static func isVerifiedAutomatic(
+        observedMode: UInt8?,
+        observedForceBit: Bool?
+    ) -> Bool {
+        guard observedMode != nil || observedForceBit != nil else { return false }
+        if observedMode == 1 || observedForceBit == true { return false }
+        return true
+    }
+}
+
 // MARK: - SMCKit
 
 public final class SMCKit: @unchecked Sendable {
@@ -273,7 +286,8 @@ public final class SMCKit: @unchecked Sendable {
     /// Batches speed/temperature updates for all fans/sensors in a single call to minimize main actor suspension.
     public func readSystemState(
         fanIndices: [Int],
-        sensorIds: [String]
+        sensorIds: [String],
+        shouldContinue: @Sendable () -> Bool = { true }
     ) -> (fanRPMs: [Double?], sensorTemps: [Double?], successfulReads: Int) {
         guard isConnected else {
             return (
@@ -285,12 +299,12 @@ public final class SMCKit: @unchecked Sendable {
 
         var fanRPMs: [Double?] = []
         for i in fanIndices {
-            fanRPMs.append(readFanSpeed(SMCKey.fanActualSpeed(i)))
+            fanRPMs.append(shouldContinue() ? readFanSpeed(SMCKey.fanActualSpeed(i)) : nil)
         }
 
         var sensorTemps: [Double?] = []
         for id in sensorIds {
-            sensorTemps.append(readTemperature(id))
+            sensorTemps.append(shouldContinue() ? readTemperature(id) : nil)
         }
 
         let successfulReads = fanRPMs.compactMap { $0 }.count + sensorTemps.compactMap { $0 }.count
@@ -369,10 +383,15 @@ public final class SMCKit: @unchecked Sendable {
     }
 
     /// Get the number of fans in the system
-    public func getFanCount() -> Int {
-        guard let val = readKey(SMCKey.fanCount) else { return 0 }
+    public func readFanCount() -> Int? {
+        guard let val = readKey(SMCKey.fanCount) else { return nil }
         let reportedCount = Int(UInt8(bitPattern: val.bytes.0))
-        return min(reportedCount, Self.maximumFanCount)
+        guard (0...Self.maximumFanCount).contains(reportedCount) else { return nil }
+        return reportedCount
+    }
+
+    public func getFanCount() -> Int {
+        readFanCount() ?? 0
     }
 
     /// Discover which temperature sensors are available
@@ -437,17 +456,16 @@ public final class SMCKit: @unchecked Sendable {
         guard isConnected, Self.isValidFanIndex(fanIndex) else { return false }
 
         if !manual {
-            let modeReset = writeFanMode(fanIndex: fanIndex, value: 0)
-            let maskReset = updateFSBitmask(fanIndex: fanIndex, manual: false)
-            let targetReset = modeReset || maskReset
-                ? false
-                : setFanSpeed(fanIndex: fanIndex, rpm: 0)
+            _ = writeFanMode(fanIndex: fanIndex, value: 0)
+            _ = updateFSBitmask(fanIndex: fanIndex, manual: false)
 
-            // Apple Silicon commonly reports mode 3 while thermalmonitord owns
-            // the fan. A rejected write is still a safe automatic state when
-            // the mode key confirms the fan is not in manual mode (1).
-            let observedAutomatic = readFanMode(fanIndex: fanIndex).map { $0 != 1 } ?? false
-            return modeReset || maskReset || targetReset || observedAutomatic
+            // Never treat a target write—or a successful write without
+            // read-back—as proof of Automatic. Firmware must confirm that both
+            // observable manual mechanisms have released the fan.
+            return FanAutomaticStatePolicy.isVerifiedAutomatic(
+                observedMode: readFanMode(fanIndex: fanIndex),
+                observedForceBit: readFSManualState(fanIndex: fanIndex)
+            )
         }
 
         guard shouldContinue() else { return false }
@@ -486,6 +504,9 @@ public final class SMCKit: @unchecked Sendable {
                 }
                 Thread.sleep(forTimeInterval: Self.manualModeRetryDelay)
             }
+            _ = writeKey(SMCKey.thermalTestMode, bytes: [0])
+            _ = writeFanMode(fanIndex: fanIndex, value: 0)
+            _ = updateFSBitmask(fanIndex: fanIndex, manual: false)
         }
 
         // A small number of firmwares expose only the target key and switch
@@ -571,6 +592,30 @@ public final class SMCKit: @unchecked Sendable {
         }
 
         return callSMC(&inputStruct, &outputStruct)
+    }
+
+    private func readFSManualState(fanIndex: Int) -> Bool? {
+        guard isConnected else { return nil }
+
+        let keyCode = fourCharCode(SMCKey.fanForce)
+        guard let info = resolveKeyInfo(keyCode: keyCode) else { return nil }
+        let size = info.dataSize
+        guard size == 1 || size == 2,
+              fanIndex < Int(size) * 8 else { return nil }
+
+        var inputStruct = SMCKeyData_t()
+        var outputStruct = SMCKeyData_t()
+        inputStruct.key = keyCode
+        inputStruct.keyInfo.dataSize = size
+        inputStruct.keyInfo.dataType = info.dataType
+        inputStruct.data8 = UInt8(SMC_CMD_READ_BYTES)
+        guard callSMC(&inputStruct, &outputStruct) else { return nil }
+
+        var mask = UInt32(UInt8(bitPattern: outputStruct.bytes.0))
+        if size == 2 {
+            mask |= UInt32(UInt8(bitPattern: outputStruct.bytes.1)) << 8
+        }
+        return (mask & (1 << fanIndex)) != 0
     }
 
     /// Set fan target speed (requires elevated privileges)
@@ -714,6 +759,19 @@ public final class SMCKit: @unchecked Sendable {
         if result != kIOReturnSuccess {
             let log = OSLog(subsystem: "com.teamstat.VentiladorMacOS.helper", category: "SMCKit")
             os_log("SMC Call Failed. cmd: %d, key: %{public}@, error: %{public}@", log: log, type: .error, input.data8, fourCharString(input.key), String(format: "0x%08X", result))
+            return false
+        }
+
+        guard outputSize == MemoryLayout<SMCKeyData_t>.stride else {
+            let log = OSLog(subsystem: "com.teamstat.VentiladorMacOS.helper", category: "SMCKit")
+            os_log(
+                "SMC returned an unexpected response size. cmd: %d, key: %{public}@, bytes: %d",
+                log: log,
+                type: .error,
+                input.data8,
+                fourCharString(input.key),
+                outputSize
+            )
             return false
         }
 

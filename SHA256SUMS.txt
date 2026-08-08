@@ -1,1 +1,1 @@
-2c38ff66ee9e76ff403df2f06b299305e2ade0cd3dc564017617f259c3562869  VentiladorMacOS-3.2.0-AppleSilicon.dmg
+8aa106fd2c83322e8c7b784750d2ea8e5fd5570d85e55b287e7d090d91a1dc91  VentiladorMacOS-3.2.1-AppleSilicon.dmg

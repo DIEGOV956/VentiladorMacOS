@@ -8,10 +8,10 @@ La app puede procesar en el propio Mac:
 
 - temperaturas, RPM, presión térmica, carga global de CPU y estado de batería;
 - modelo del Mac y versión de macOS para determinar compatibilidad;
-- nombres e identificadores de aplicaciones que el usuario decide vigilar;
+- nombres e identificadores de aplicaciones demandantes mientras el monitoreo consciente de apps está activado. Esta función está activa inicialmente, incluye una lista local de apps conocidas y también puede detectar otras apps que superen el umbral de CPU; puede desactivarse desde Ajustes;
 - perfiles, curvas, estadísticas agregadas e historial térmico.
 
-Estos datos se guardan en `~/Library/Application Support/VentiladorMacOS/` y en las preferencias locales de la aplicación. Los archivos privados usan permisos restringidos cuando el sistema de archivos lo permite.
+Los perfiles por aplicación solo se conservan después de detectar una sesión demandante suficiente para el aprendizaje. Estos datos se guardan en `~/Library/Application Support/VentiladorMacOS/` y en las preferencias locales de la aplicación. Los archivos privados usan permisos restringidos cuando el sistema de archivos lo permite.
 
 ## Datos que no se recopilan
 

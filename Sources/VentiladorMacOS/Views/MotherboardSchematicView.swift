@@ -39,9 +39,18 @@ struct MotherboardSchematicView: View {
                 let height = geometry.size.height
                 let componentWidth = min(max(width * 0.135, 104), 150)
                 let componentHeight = min(max(height * 0.22, 84), 116)
+                let ambientTemperature = averageTemperature(for: .ambient)
+                let bottomRow = MotherboardBottomRowLayout(
+                    availableWidth: width,
+                    componentWidth: componentWidth,
+                    hasAmbient: ambientTemperature != nil
+                )
 
                 ZStack {
-                    ThermalTraceCanvas()
+                    ThermalTraceCanvas(
+                        batteryXFraction: bottomRow.batteryCenterX / max(width, 1),
+                        ambientXFraction: bottomRow.ambientCenterX.map { $0 / max(width, 1) }
+                    )
 
                     GlassEffectContainer(spacing: 18) {
                         ZStack {
@@ -95,17 +104,17 @@ struct MotherboardSchematicView: View {
                                 temperature: averageTemperature(for: .battery),
                                 horizontal: true
                             )
-                            .frame(width: min(max(width * 0.48, 250), 480), height: 78)
-                            .position(x: width * 0.51, y: height * 0.76)
+                            .frame(width: bottomRow.batteryWidth, height: 78)
+                            .position(x: bottomRow.batteryCenterX, y: height * 0.76)
 
-                            if averageTemperature(for: .ambient) != nil {
+                            if let ambientTemperature, let ambientCenterX = bottomRow.ambientCenterX {
                                 ComponentMapNode(
                                     title: "AMBIENTE",
                                     category: .ambient,
-                                    temperature: averageTemperature(for: .ambient)
+                                    temperature: ambientTemperature
                                 )
                                 .frame(width: componentWidth, height: 78)
-                                .position(x: width * 0.76, y: height * 0.69)
+                                .position(x: ambientCenterX, y: height * 0.76)
                             }
                         }
                     }
@@ -124,7 +133,38 @@ struct MotherboardSchematicView: View {
     }
 }
 
+struct MotherboardBottomRowLayout: Sendable {
+    let batteryWidth: CGFloat
+    let batteryCenterX: CGFloat
+    let ambientCenterX: CGFloat?
+    let separation: CGFloat
+
+    init(availableWidth: CGFloat, componentWidth: CGFloat, hasAmbient: Bool) {
+        separation = min(max(availableWidth * 0.035, 24), 40)
+        batteryWidth = hasAmbient
+            ? min(max(availableWidth * 0.32, 220), 340)
+            : min(max(availableWidth * 0.48, 250), 480)
+
+        let rowWidth = batteryWidth + (hasAmbient ? separation + componentWidth : 0)
+        let leading = max((availableWidth - rowWidth) / 2, 12)
+        batteryCenterX = leading + batteryWidth / 2
+        ambientCenterX = hasAmbient
+            ? leading + batteryWidth + separation + componentWidth / 2
+            : nil
+    }
+
+    func horizontalGap(toAmbientWithWidth ambientWidth: CGFloat) -> CGFloat? {
+        guard let ambientCenterX else { return nil }
+        let batteryTrailing = batteryCenterX + batteryWidth / 2
+        let ambientLeading = ambientCenterX - ambientWidth / 2
+        return ambientLeading - batteryTrailing
+    }
+}
+
 private struct ThermalTraceCanvas: View {
+    let batteryXFraction: CGFloat
+    let ambientXFraction: CGFloat?
+
     var body: some View {
         Canvas { context, size in
             var mainTrace = Path()
@@ -141,7 +181,13 @@ private struct ThermalTraceCanvas: View {
             branches.move(to: CGPoint(x: size.width * 0.76, y: size.height * 0.42))
             branches.addLine(to: CGPoint(x: size.width * 0.76, y: size.height * 0.34))
             branches.move(to: CGPoint(x: size.width * 0.51, y: size.height * 0.50))
-            branches.addLine(to: CGPoint(x: size.width * 0.51, y: size.height * 0.72))
+            branches.addLine(to: CGPoint(x: size.width * 0.51, y: size.height * 0.62))
+            branches.addLine(to: CGPoint(x: size.width * batteryXFraction, y: size.height * 0.70))
+            if let ambientXFraction {
+                branches.move(to: CGPoint(x: size.width * 0.60, y: size.height * 0.50))
+                branches.addLine(to: CGPoint(x: size.width * 0.60, y: size.height * 0.61))
+                branches.addLine(to: CGPoint(x: size.width * ambientXFraction, y: size.height * 0.70))
+            }
 
             context.stroke(
                 mainTrace,

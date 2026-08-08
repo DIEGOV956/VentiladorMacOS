@@ -1,6 +1,7 @@
 import Foundation
 import IOKit.ps
 import Security
+import SystemConfiguration
 import Darwin
 import OSLog
 import VentiladorSMCCore
@@ -20,22 +21,24 @@ private struct CodeIdentity {
 
 private enum XPCClientValidator {
     static func isAuthorized(_ connection: NSXPCConnection) -> Bool {
-        #if DEBUG
-        // Bypass strict validation for local development builds.
-        return true
-        #else
         guard let clientIdentity = identity(for: connection),
-              let serverIdentity = bundledAppIdentity() ?? selfIdentity() else {
+              let serverIdentity = bundledAppIdentity(),
+              let consoleUserIdentifier = activeConsoleUserIdentifier() else {
             return false
         }
 
-        guard clientIdentity.teamIdentifier == serverIdentity.teamIdentifier,
-              clientIdentity.identifier == serverIdentity.identifier else {
-            return false
-        }
-
-        return true
-        #endif
+        return FanControlClientIdentityPolicy.isAuthorized(
+            clientIdentifier: clientIdentity.identifier,
+            clientTeamIdentifier: clientIdentity.teamIdentifier,
+            clientPath: clientIdentity.path,
+            clientCDHash: clientIdentity.cdHash,
+            clientUserIdentifier: connection.effectiveUserIdentifier,
+            expectedIdentifier: serverIdentity.identifier,
+            expectedTeamIdentifier: serverIdentity.teamIdentifier,
+            expectedPath: serverIdentity.path,
+            expectedCDHash: serverIdentity.cdHash,
+            expectedUserIdentifier: consoleUserIdentifier
+        )
     }
 
     private static func identity(for connection: NSXPCConnection) -> CodeIdentity? {
@@ -56,12 +59,6 @@ private enum XPCClientValidator {
             return nil
         }
         return identity(for: dynamicCode)
-    }
-
-    private static func selfIdentity() -> CodeIdentity? {
-        var code: SecCode?
-        guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return nil }
-        return identity(for: code)
     }
 
     private static func bundledAppIdentity() -> CodeIdentity? {
@@ -134,6 +131,23 @@ private enum XPCClientValidator {
             cdHash: cdHash
         )
     }
+
+    private static func activeConsoleUserIdentifier() -> uid_t? {
+        var userIdentifier: uid_t = 0
+        var groupIdentifier: gid_t = 0
+        guard let user = SCDynamicStoreCopyConsoleUser(
+            nil,
+            &userIdentifier,
+            &groupIdentifier
+        ) as String?,
+        !user.isEmpty,
+        user != "loginwindow",
+        userIdentifier != 0,
+        userIdentifier != uid_t.max else {
+            return nil
+        }
+        return userIdentifier
+    }
 }
 
 /// Thread-safe latch set directly by the IOPowerSources callback. It does not
@@ -197,6 +211,7 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
     private var lastHeartbeat: ContinuousClock.Instant?
     private var manualFanIndices: Set<Int> = []
     private var pendingFanTargets: [Int: Double] = [:]
+    private var automaticRecoveryPending = true
     private var activeConnections = 0
     private var watchdogResetCount = 0
     private var controlGeneration: UInt64 = 0
@@ -228,7 +243,7 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
     func clientDisconnected() {
         queue.async { [self] in
             activeConnections = max(0, activeConnections - 1)
-            if activeConnections == 0 && !manualFanIndices.isEmpty {
+            if activeConnections == 0 && (!manualFanIndices.isEmpty || automaticRecoveryPending) {
                 helperLog.warning("XPC client disconnected; restoring automatic fan control")
                 _ = resetAllFansLocked(reason: "client-disconnected")
             }
@@ -253,6 +268,10 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
         queue.async { [self] in
             guard !isPowerTransitionSafetyActiveLocked() else {
                 reply(false, "Power transition safety window active")
+                return
+            }
+            guard !automaticRecoveryPending else {
+                reply(false, "Automatic recovery is still pending")
                 return
             }
             guard validateFanLocked(fanIndex),
@@ -289,6 +308,10 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
         queue.async { [self] in
             guard !manual || !isPowerTransitionSafetyActiveLocked() else {
                 reply(false, "Power transition safety window active")
+                return
+            }
+            guard !manual || !automaticRecoveryPending else {
+                reply(false, "Automatic recovery is still pending")
                 return
             }
             guard validateFanLocked(fanIndex) else {
@@ -335,6 +358,10 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
         queue.async { [self] in
             guard !manual || !isPowerTransitionSafetyActiveLocked() else {
                 reply(false, "Power transition safety window active")
+                return
+            }
+            guard !manual || !automaticRecoveryPending else {
+                reply(false, "Automatic recovery is still pending")
                 return
             }
             let success = applyFanStateLocked(
@@ -425,6 +452,7 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
                 "watchdogResetCount": watchdogResetCount,
                 "powerTransitionResetCount": powerTransitionResetCount,
                 "powerTransitionHandoffSucceeded": powerTransitionHandoffSucceeded,
+                "automaticRecoveryPending": automaticRecoveryPending,
                 "powerTransitionSafetyActive": PowerTransitionSafetyPolicy.isActive(
                     remainingSeconds: safetyRemaining
                 ),
@@ -462,8 +490,8 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
             // Ftst lease and forget ownership so the helper cannot keep
             // thermalmonitord displaced during a power transition.
             _ = smc.endManualControlSession()
-            manualFanIndices.removeAll()
             pendingFanTargets.removeAll()
+            automaticRecoveryPending = true
             controlGeneration &+= 1
         }
         powerTransitionHandoffSucceeded = resetSucceeded
@@ -505,6 +533,8 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
                 releaseManualSessionIfIdleLocked()
                 lastHeartbeat = clock.now
             } else {
+                manualFanIndices.insert(fanIndex)
+                automaticRecoveryPending = true
                 helperLog.error("Could not restore automatic mode; fan=\(fanIndex)")
             }
             return success
@@ -532,7 +562,13 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
             // claimed until macOS wakes it for thermal demand. Preserve the
             // requested target and retry from the watchdog, but explicitly
             // leave the hardware in Automatic meanwhile.
-            _ = smc.enableManualMode(fanIndex: fanIndex, manual: false)
+            guard smc.enableManualMode(fanIndex: fanIndex, manual: false) else {
+                pendingFanTargets[fanIndex] = nil
+                manualFanIndices.insert(fanIndex)
+                automaticRecoveryPending = true
+                helperLog.fault("Could not verify rollback after deferred fan activation; fan=\(fanIndex)")
+                return false
+            }
             pendingFanTargets[fanIndex] = safeTarget
             manualFanIndices.insert(fanIndex)
             lastHeartbeat = clock.now
@@ -541,15 +577,20 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
             )
             return true
         case .failed:
-            _ = smc.enableManualMode(fanIndex: fanIndex, manual: false)
+            let rollbackSucceeded = smc.enableManualMode(fanIndex: fanIndex, manual: false)
             pendingFanTargets[fanIndex] = nil
-            manualFanIndices.remove(fanIndex)
+            if rollbackSucceeded {
+                manualFanIndices.remove(fanIndex)
+            } else {
+                manualFanIndices.insert(fanIndex)
+                automaticRecoveryPending = true
+            }
             releaseManualSessionIfIdleLocked()
             let observedActual = smc.readFanSpeed("F\(fanIndex)Ac") ?? -1
             let observedTarget = smc.readFanSpeed("F\(fanIndex)Tg") ?? -1
             let observedMode = smc.readFanMode(fanIndex: fanIndex).map(Int.init) ?? -1
             helperLog.error(
-                "SMC rejected atomic fan state; fan=\(fanIndex) requested=\(safeTarget) actual=\(observedActual) target=\(observedTarget) mode=\(observedMode)"
+                "SMC rejected atomic fan state; fan=\(fanIndex) requested=\(safeTarget) actual=\(observedActual) target=\(observedTarget) mode=\(observedMode) rollback=\(rollbackSucceeded)"
             )
             return false
         }
@@ -621,9 +662,20 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
 
     @discardableResult
     private func resetAllFansLocked(reason: String) -> Bool {
-        guard smc.open() else { return false }
-        let count = smc.getFanCount()
-        guard (1...SMCKit.maximumFanCount).contains(count) else { return false }
+        guard smc.open(), let count = smc.readFanCount() else {
+            automaticRecoveryPending = true
+            helperLog.fault("Could not verify automatic fan control; reason=\(reason, privacy: .public)")
+            return false
+        }
+
+        if count == 0 {
+            manualFanIndices.removeAll()
+            pendingFanTargets.removeAll()
+            automaticRecoveryPending = false
+            controlGeneration &+= 1
+            helperLog.info("No physical fans reported; automatic control is trivially safe")
+            return true
+        }
 
         var failedIndices: Set<Int> = []
         for fanIndex in 0..<count {
@@ -633,11 +685,18 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
         }
         manualFanIndices = failedIndices
         pendingFanTargets.removeAll()
+        automaticRecoveryPending = !failedIndices.isEmpty
         if failedIndices.isEmpty {
             _ = smc.endManualControlSession()
         }
         controlGeneration &+= 1
-        helperLog.info("Restored automatic fan control; reason=\(reason, privacy: .public)")
+        if failedIndices.isEmpty {
+            helperLog.info("Restored automatic fan control; reason=\(reason, privacy: .public)")
+        } else {
+            helperLog.fault(
+                "Automatic fan recovery remains pending; reason=\(reason, privacy: .public), failed=\(failedIndices.sorted())"
+            )
+        }
         return failedIndices.isEmpty
     }
 
@@ -645,6 +704,12 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
         // Never refresh Ftst, retry a deferred target, or perform any other
         // nonessential SMC write while macOS changes its power source.
         guard !isPowerTransitionSafetyActiveLocked() else { return }
+
+        if automaticRecoveryPending {
+            helperLog.warning("Retrying pending automatic fan recovery")
+            _ = resetAllFansLocked(reason: "automatic-recovery-retry")
+            return
+        }
 
         let age = heartbeatAgeSecondsLocked()
         guard FanWatchdogPolicy.shouldRestoreAutomatic(

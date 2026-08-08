@@ -114,6 +114,30 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(metrics[2].temperature, 32, accuracy: 0.000_001)
     }
 
+    func testPhysicalMapKeepsBatteryAndAmbientSeparated() {
+        for width in [650.0, 900.0, 1_280.0, 1_600.0] {
+            let componentWidth = min(max(width * 0.135, 104), 150)
+            let layout = MotherboardBottomRowLayout(
+                availableWidth: width,
+                componentWidth: componentWidth,
+                hasAmbient: true
+            )
+
+            XCTAssertGreaterThanOrEqual(
+                layout.horizontalGap(toAmbientWithWidth: componentWidth) ?? -1,
+                24
+            )
+        }
+
+        let withoutAmbient = MotherboardBottomRowLayout(
+            availableWidth: 900,
+            componentWidth: 121.5,
+            hasAmbient: false
+        )
+        XCTAssertNil(withoutAmbient.ambientCenterX)
+        XCTAssertEqual(withoutAmbient.batteryCenterX, 450, accuracy: 0.000_001)
+    }
+
     func testSMCValidationRejectsMalformedInput() {
         XCTAssertTrue(SMCKit.isValidFanIndex(0))
         XCTAssertTrue(SMCKit.isValidFanIndex(9))
@@ -341,6 +365,54 @@ final class CoreLogicTests: XCTestCase {
             "/Applications/VentiladorMacOS.app/Contents/Library/HelperTools/otro.helper"
         )
         XCTAssertNil(FanControlBundleLayout.mainExecutableURL(forHelperExecutable: impersonator))
+    }
+
+    func testPrivilegedClientIdentityRequiresExactPathHashAndUser() {
+        let expectedHash = Data([0x10, 0x20, 0x30])
+        let expectedPath = "/Applications/VentiladorMacOS.app/Contents/MacOS/VentiladorMacOS"
+        let authorize: (String, Data, UInt32) -> Bool = { path, hash, user in
+            FanControlClientIdentityPolicy.isAuthorized(
+                clientIdentifier: FanControlXPC.mainAppIdentifier,
+                clientTeamIdentifier: nil,
+                clientPath: path,
+                clientCDHash: hash,
+                clientUserIdentifier: user,
+                expectedIdentifier: FanControlXPC.mainAppIdentifier,
+                expectedTeamIdentifier: nil,
+                expectedPath: expectedPath,
+                expectedCDHash: expectedHash,
+                expectedUserIdentifier: 501
+            )
+        }
+
+        XCTAssertTrue(authorize(expectedPath, expectedHash, 501))
+        XCTAssertFalse(authorize("/tmp/VentiladorMacOS", expectedHash, 501))
+        XCTAssertFalse(authorize(expectedPath, Data([0x99]), 501))
+        XCTAssertFalse(authorize(expectedPath, expectedHash, 502))
+        XCTAssertFalse(authorize(expectedPath, expectedHash, 0))
+    }
+
+    func testAutomaticFanStateRequiresVerifiedReadBack() {
+        XCTAssertTrue(FanAutomaticStatePolicy.isVerifiedAutomatic(
+            observedMode: 0,
+            observedForceBit: false
+        ))
+        XCTAssertTrue(FanAutomaticStatePolicy.isVerifiedAutomatic(
+            observedMode: 3,
+            observedForceBit: nil
+        ))
+        XCTAssertFalse(FanAutomaticStatePolicy.isVerifiedAutomatic(
+            observedMode: 1,
+            observedForceBit: false
+        ))
+        XCTAssertFalse(FanAutomaticStatePolicy.isVerifiedAutomatic(
+            observedMode: 0,
+            observedForceBit: true
+        ))
+        XCTAssertFalse(FanAutomaticStatePolicy.isVerifiedAutomatic(
+            observedMode: nil,
+            observedForceBit: nil
+        ))
     }
 
     func testSingleFlightGateCoalescesOverlappingPolls() {

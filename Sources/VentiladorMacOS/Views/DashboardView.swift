@@ -345,7 +345,7 @@ struct DashboardView: View {
                         .fill(monitor.isConnected ? Color.green : Color.orange)
                         .frame(width: 6, height: 6)
                         .shadow(color: (monitor.isConnected ? Color.green : Color.orange).opacity(0.6), radius: 3)
-                    Text(monitor.isConnected ? "SMC Conectado".localized : "Solo lectura".localized)
+                    Text(monitor.isConnected ? "SMC conectado".localized : "Solo lectura".localized)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                 }
@@ -650,7 +650,7 @@ struct DashboardView: View {
                         .fill(monitor.isConnected ? Color.green : Color.orange)
                         .frame(width: 6, height: 6)
                         .shadow(color: (monitor.isConnected ? Color.green : Color.orange).opacity(0.6), radius: 3)
-                    Text(monitor.isConnected ? "SMC Conectado".localized : "Solo lectura".localized)
+                    Text(monitor.isConnected ? "SMC conectado".localized : "Solo lectura".localized)
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(.secondary)
                 }

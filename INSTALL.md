@@ -4,11 +4,11 @@ Ventilador macOS se distribuye gratuitamente con firma ad-hoc, sin certificado D
 
 ## Instalar
 
-1. Descarga `VentiladorMacOS-3.2.0-AppleSilicon.dmg` únicamente desde [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest).
+1. Descarga `VentiladorMacOS-3.2.1-AppleSilicon.dmg` únicamente desde [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest).
 2. Verifica el hash publicado:
 
    ```sh
-   shasum -a 256 ~/Downloads/VentiladorMacOS-3.2.0-AppleSilicon.dmg
+   shasum -a 256 ~/Downloads/VentiladorMacOS-3.2.1-AppleSilicon.dmg
    ```
 
 3. Abre el DMG y arrastra **Ventilador macOS** a **Aplicaciones**.

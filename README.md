@@ -37,7 +37,7 @@ Descarga la **Community Build** desde [GitHub Releases](https://github.com/DIEGO
 
 Requisitos:
 
-- Mac con Apple Silicon (M1 o posterior).
+- MacBook Neo con A18 Pro o Mac con Apple Silicon serie M.
 - macOS 26.0 o posterior.
 - Los equipos sin ventilador funcionan en modo de monitoreo.
 
@@ -63,6 +63,8 @@ El monitoreo no necesita privilegios. El control activo es opcional y utiliza un
 - Operaciones manuales transaccionales con rollback a Automático.
 - Watchdog de 12 segundos y reconciliación después de suspensión o reinicio.
 - Aislamiento inmediato de escrituras SMC durante cambios entre corriente y batería.
+- Confirmación por lectura del retorno a Automático y reintentos persistentes si el SMC no responde.
+- Muestreo de procesos fuera del hilo principal y sondeos cancelables durante cambios de energía.
 - Sin ejecución de comandos, acceso de red ni escritura de archivos desde el helper privilegiado.
 
 Consulta [SECURITY.md](SECURITY.md) para la arquitectura y el riesgo residual.

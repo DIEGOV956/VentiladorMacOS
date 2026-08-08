@@ -9,11 +9,11 @@ El canal actual usa firma ad-hoc y no requiere una cuenta Apple Developer de pag
 ./build_dmg.sh
 ```
 
-El resultado es `VentiladorMacOS-3.2.0-AppleSilicon.dmg`. Antes de publicarlo:
+El resultado es `VentiladorMacOS-3.2.1-AppleSilicon.dmg`. Antes de publicarlo:
 
 ```sh
 codesign --verify --deep --strict --verbose=2 /ruta/VentiladorMacOS.app
-shasum -a 256 VentiladorMacOS-3.2.0-AppleSilicon.dmg
+shasum -a 256 VentiladorMacOS-3.2.1-AppleSilicon.dmg
 ```
 
 La página de descarga debe identificarlo como **Community Build sin notarizar**, incluir el SHA-256 y enlazar [INSTALL.md](INSTALL.md). La app no debe afirmar que Gatekeeper o Apple han validado el paquete.
@@ -32,7 +32,7 @@ NOTARY_PROFILE="ventilador-notary" \
 UPDATE_MANIFEST_URL="https://github.com/DIEGOV956/VentiladorMacOS/releases/latest/download/VentiladorMacOS-update.json" \
 UPDATE_PUBLIC_KEY_BASE64="CLAVE_PUBLICA_BASE64" \
 UPDATE_PRIVATE_KEY_PATH="/ruta/local/segura/update-ed25519.key" \
-UPDATE_DOWNLOAD_URL="https://github.com/DIEGOV956/VentiladorMacOS/releases/download/v3.2.0/VentiladorMacOS-3.2.0-AppleSilicon.dmg" \
+UPDATE_DOWNLOAD_URL="https://github.com/DIEGOV956/VentiladorMacOS/releases/download/v3.2.1/VentiladorMacOS-3.2.1-AppleSilicon.dmg" \
 ./build_dmg.sh
 ```
 

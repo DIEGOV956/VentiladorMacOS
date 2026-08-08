@@ -8,7 +8,7 @@ public enum FanControlXPC {
     public static let mainExecutableName = "VentiladorMacOS"
     public static let watchdogTimeout: TimeInterval = 12
     public static let controlOperationTimeout: TimeInterval = 12
-    public static let helperSchemaVersion = 9
+    public static let helperSchemaVersion = 10
 }
 
 /// Shared fail-safe policy for AC/battery transitions. Both the GUI and the
@@ -51,6 +51,37 @@ public enum FanControlBundleLayout {
             .appendingPathComponent("MacOS", isDirectory: true)
             .appendingPathComponent(FanControlXPC.mainExecutableName, isDirectory: false)
             .standardizedFileURL
+    }
+}
+
+/// Fail-closed identity policy shared with tests. Ad-hoc community builds have
+/// no Team ID, so their privileged boundary also binds the exact executable
+/// path and CDHash instead of trusting the bundle identifier alone.
+public enum FanControlClientIdentityPolicy {
+    public static func isAuthorized(
+        clientIdentifier: String,
+        clientTeamIdentifier: String?,
+        clientPath: String,
+        clientCDHash: Data,
+        clientUserIdentifier: UInt32,
+        expectedIdentifier: String,
+        expectedTeamIdentifier: String?,
+        expectedPath: String,
+        expectedCDHash: Data,
+        expectedUserIdentifier: UInt32
+    ) -> Bool {
+        guard clientUserIdentifier != 0,
+              clientUserIdentifier == expectedUserIdentifier,
+              !clientIdentifier.isEmpty,
+              clientIdentifier == expectedIdentifier,
+              clientTeamIdentifier == expectedTeamIdentifier,
+              !clientPath.isEmpty,
+              clientPath == expectedPath,
+              !clientCDHash.isEmpty,
+              clientCDHash == expectedCDHash else {
+            return false
+        }
+        return true
     }
 }
 
