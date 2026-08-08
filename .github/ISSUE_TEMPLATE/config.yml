@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Reporte privado de seguridad
+    url: https://github.com/DIEGOV956/VentiladorMacOS/security/advisories/new
+    about: No publiques vulnerabilidades en un issue.

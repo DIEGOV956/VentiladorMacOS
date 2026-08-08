@@ -1,0 +1,33 @@
+# macOS Finder and system files
+.DS_Store
+.AppleDouble
+.LSOverride
+Icon
+._*
+.DocumentRevisions-V100
+.fseventsd
+.Spotlight-V100
+.TemporaryItems
+.Trashes
+.VolumeIcon.icns
+
+# Swift Package Manager / Xcode builds
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcuserstate
+
+# Build outputs
+*.dmg
+*.log
+build_error.log
+
+# Local release credentials and generated update artifacts
+.env
+.env.*
+*.key
+*.p12
+*.cer
+*.mobileprovision
+VentiladorMacOS-update.json

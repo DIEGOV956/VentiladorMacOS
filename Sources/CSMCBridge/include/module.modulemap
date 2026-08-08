@@ -1,0 +1,4 @@
+module CSMCBridge {
+    header "smc_bridge.h"
+    export *
+}

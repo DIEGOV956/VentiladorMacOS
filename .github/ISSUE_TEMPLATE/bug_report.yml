@@ -1,0 +1,52 @@
+name: Reporte de error
+description: Informa un problema reproducible de Ventilador macOS
+title: "[Bug]: "
+labels: [bug, triage]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Gracias por el reporte. No adjuntes sysdiagnose completos ni datos privados.
+  - type: input
+    id: version
+    attributes:
+      label: Versión de Ventilador macOS
+      placeholder: "3.2.0"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Mac y chip
+      placeholder: "MacBook Pro / M3 Pro"
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: Versión y build de macOS
+      placeholder: "macOS 26.0 (25A...)"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Pasos para reproducir
+      description: Incluye el modo activo y el comportamiento esperado.
+    validations:
+      required: true
+  - type: textarea
+    id: observed
+    attributes:
+      label: Resultado observado
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Comprobaciones
+      options:
+        - label: Volví los ventiladores a Automático si observé un comportamiento anormal.
+          required: true
+        - label: Revisé el contenido de cualquier diagnóstico antes de compartirlo.
+          required: true

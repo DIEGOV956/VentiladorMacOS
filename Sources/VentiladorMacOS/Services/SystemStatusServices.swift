@@ -1,0 +1,827 @@
+// SystemStatusServices.swift
+// Consolidated system status monitoring services, hardware compatibility reports, loggers, and system utility managers.
+
+import Foundation
+import IOKit.ps
+import AppKit
+import Combine
+import OSLog
+import ServiceManagement
+import Darwin
+
+// MARK: - App Logger
+
+enum AppLogger {
+    private static let subsystem = "com.teamstat.VentiladorMacOS"
+
+    static let monitor = Logger(subsystem: subsystem, category: "monitor")
+    static let smc = Logger(subsystem: subsystem, category: "smc")
+    static let helper = Logger(subsystem: subsystem, category: "privileged-helper")
+    static let learning = Logger(subsystem: subsystem, category: "learning")
+    static let monitorSignposter = OSSignposter(logger: monitor)
+    static let smcSignposter = OSSignposter(logger: smc)
+}
+
+// MARK: - Single Flight Gate & Control Retry Policy
+
+struct SingleFlightGate: Sendable {
+    private(set) var isActive = false
+
+    mutating func begin() -> Bool {
+        guard !isActive else { return false }
+        isActive = true
+        return true
+    }
+
+    mutating func end() {
+        isActive = false
+    }
+}
+
+enum ControlRetryPolicy {
+    static let delays: [TimeInterval] = [0.5, 1, 2, 5, 10, 30]
+
+    static func delay(afterConsecutiveFailures failures: Int) -> TimeInterval {
+        guard failures > 0 else { return 0 }
+        return delays[min(failures - 1, delays.count - 1)]
+    }
+
+    static func shouldShowRestrictedState(afterConsecutiveFailures failures: Int) -> Bool {
+        failures >= 3
+    }
+}
+
+enum TelemetryPublicationPolicy {
+    static let fanRPMDelta = 15.0
+    static let temperatureDelta = 0.2
+
+    static func shouldPublishFanRPM(previous: Double, next: Double) -> Bool {
+        guard next.isFinite, next >= 0 else { return false }
+        guard previous.isFinite, previous >= 0 else { return true }
+
+        let stoppedStateChanged = (previous < 1) != (next < 1)
+        return stoppedStateChanged || abs(next - previous) >= fanRPMDelta
+    }
+
+    static func shouldPublishTemperature(previous: Double, next: Double) -> Bool {
+        guard next.isFinite, (5.0..<115.0).contains(next) else { return false }
+        guard previous.isFinite, (5.0..<115.0).contains(previous) else { return true }
+        return abs(next - previous) >= temperatureDelta
+    }
+}
+
+enum ProcessCPUUsagePolicy {
+    static let visibleContributorThreshold = 0.05
+    static let watchedAppThreshold = 0.10
+    static let generalAppThreshold = 0.35
+    static let watchedAppReleaseThreshold = 0.07
+    static let generalAppReleaseThreshold = 0.25
+    static let smoothingFactor = 0.5
+    static let nanosecondsPerTick: Double = {
+        var info = mach_timebase_info_data_t()
+        guard mach_timebase_info(&info) == KERN_SUCCESS, info.denom > 0 else {
+            return 1
+        }
+        return Double(info.numer) / Double(info.denom)
+    }()
+
+    static func fraction(
+        previousTicks: UInt64,
+        currentTicks: UInt64,
+        elapsed: TimeInterval,
+        nanosecondsPerTick: Double = ProcessCPUUsagePolicy.nanosecondsPerTick
+    ) -> Double {
+        guard elapsed.isFinite,
+              elapsed > 0,
+              nanosecondsPerTick.isFinite,
+              nanosecondsPerTick > 0,
+              currentTicks >= previousTicks else {
+            return 0
+        }
+        let elapsedNanoseconds = Double(currentTicks - previousTicks) * nanosecondsPerTick
+        return elapsedNanoseconds / 1_000_000_000 / elapsed
+    }
+
+    static func smoothed(previous: Double?, measurement: Double) -> Double {
+        guard measurement.isFinite, measurement >= 0 else {
+            return previous ?? 0
+        }
+        guard let previous, previous.isFinite, previous >= 0 else {
+            return measurement
+        }
+        return previous + smoothingFactor * (measurement - previous)
+    }
+
+    static func isHeavy(
+        cpuFraction: Double,
+        isWatchedApp: Bool,
+        wasHeavy: Bool = false
+    ) -> Bool {
+        guard cpuFraction.isFinite, cpuFraction >= 0 else { return false }
+        let threshold: Double
+        if wasHeavy {
+            threshold = isWatchedApp
+                ? watchedAppReleaseThreshold
+                : generalAppReleaseThreshold
+        } else {
+            threshold = isWatchedApp
+                ? watchedAppThreshold
+                : generalAppThreshold
+        }
+        return cpuFraction >= threshold
+    }
+}
+
+// MARK: - Launch At Login Manager
+
+struct LaunchAtLoginManager {
+    static var isEnabled: Bool {
+        SMAppService.mainApp.status == .enabled
+    }
+
+    static func setEnabled(_ enabled: Bool) {
+        let service = SMAppService.mainApp
+        if enabled {
+            if service.status != .enabled {
+                do {
+                    try service.register()
+                    print("[LaunchAtLogin] Main app registered successfully.")
+                } catch {
+                    print("[LaunchAtLogin] Failed to register: \(error)")
+                }
+            }
+        } else {
+            if service.status == .enabled {
+                do {
+                    try service.unregister()
+                    print("[LaunchAtLogin] Main app unregistered successfully.")
+                } catch {
+                    print("[LaunchAtLogin] Failed to unregister: \(error)")
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Power Notification Context & Power State Service
+
+private final class PowerNotificationContext: @unchecked Sendable {
+    weak var owner: PowerStateService?
+
+    init(owner: PowerStateService) {
+        self.owner = owner
+    }
+}
+
+@MainActor
+final class PowerStateService: ObservableObject {
+    @Published var isOnBattery: Bool = false
+    @Published var batteryLevel: Int? = nil
+    @Published private(set) var systemThermalState = ProcessInfo.processInfo.thermalState
+    @Published private(set) var isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @Published var isOptimizeForBatteryEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(isOptimizeForBatteryEnabled, forKey: "optimizeForBattery")
+        }
+    }
+
+    private var runLoopSource: CFRunLoopSource?
+    private var callbackContext: Unmanaged<PowerNotificationContext>?
+    private var systemStateObservers = Set<AnyCancellable>()
+
+    init() {
+        self.isOptimizeForBatteryEnabled = UserDefaults.standard.object(forKey: "optimizeForBattery") as? Bool ?? true
+        updatePowerState()
+        observeSystemConditions()
+        startMonitoring()
+    }
+
+    isolated deinit {
+        stopMonitoring()
+    }
+
+    private func startMonitoring() {
+        stopMonitoring()
+        let retainedContext = Unmanaged.passRetained(PowerNotificationContext(owner: self))
+        callbackContext = retainedContext
+        let context = retainedContext.toOpaque()
+        if let sourceRef = IOPSNotificationCreateRunLoopSource({ context in
+            guard let context = context else { return }
+            let box = Unmanaged<PowerNotificationContext>.fromOpaque(context).takeUnretainedValue()
+            Task { @MainActor in
+                box.owner?.updatePowerState()
+            }
+        }, context) {
+            let source = sourceRef.takeRetainedValue()
+            CFRunLoopAddSource(CFRunLoopGetMain(), source, .defaultMode)
+            runLoopSource = source
+        } else {
+            callbackContext?.release()
+            callbackContext = nil
+        }
+    }
+
+    private func stopMonitoring() {
+        if let source = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .defaultMode)
+            CFRunLoopSourceInvalidate(source)
+            runLoopSource = nil
+        }
+        callbackContext?.release()
+        callbackContext = nil
+    }
+
+    private func observeSystemConditions() {
+        NotificationCenter.default.publisher(for: ProcessInfo.thermalStateDidChangeNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateSystemConditions()
+            }
+            .store(in: &systemStateObservers)
+
+        NotificationCenter.default.publisher(for: .NSProcessInfoPowerStateDidChange)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.updateSystemConditions()
+            }
+            .store(in: &systemStateObservers)
+    }
+
+    private func updateSystemConditions() {
+        let processInfo = ProcessInfo.processInfo
+        systemThermalState = processInfo.thermalState
+        isLowPowerModeEnabled = processInfo.isLowPowerModeEnabled
+    }
+
+    private func updatePowerState() {
+        let snapshot = IOPSCopyPowerSourcesInfo()?.takeRetainedValue()
+        let sources = IOPSCopyPowerSourcesList(snapshot)?.takeRetainedValue() as? [CFTypeRef] ?? []
+
+        guard !sources.isEmpty else {
+            isOnBattery = false
+            batteryLevel = nil
+            return
+        }
+
+        var foundInternalBattery = false
+        var updatedIsOnBattery = false
+        var updatedBatteryLevel: Int?
+
+        for source in sources {
+            guard let info = IOPSGetPowerSourceDescription(snapshot, source)?.takeUnretainedValue() as? [String: Any] else {
+                continue
+            }
+            guard info[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else {
+                continue
+            }
+            foundInternalBattery = true
+
+            if let powerSource = info[kIOPSPowerSourceStateKey] as? String {
+                updatedIsOnBattery = (powerSource == kIOPSBatteryPowerValue)
+            }
+
+            if let currentCapacity = info[kIOPSCurrentCapacityKey] as? Int,
+               let maximumCapacity = info[kIOPSMaxCapacityKey] as? Int,
+               maximumCapacity > 0 {
+                let percentage = Double(currentCapacity) / Double(maximumCapacity) * 100.0
+                updatedBatteryLevel = min(max(Int(percentage.rounded()), 0), 100)
+            }
+            break
+        }
+
+        isOnBattery = foundInternalBattery && updatedIsOnBattery
+        batteryLevel = foundInternalBattery ? updatedBatteryLevel : nil
+    }
+
+    var shouldOptimizeForBattery: Bool {
+        isOptimizeForBatteryEnabled && (isOnBattery || isLowPowerModeEnabled)
+    }
+
+    var powerStateDescription: String {
+        if isLowPowerModeEnabled {
+            return isOnBattery ? "Batería · Bajo consumo" : "Bajo consumo"
+        }
+        if isOnBattery {
+            if let level = batteryLevel {
+                return "Batería \(level)%"
+            }
+            return "Batería"
+        }
+        return "Enchufado"
+    }
+
+    var thermalStateDescription: String {
+        switch systemThermalState {
+        case .nominal: return "Nominal"
+        case .fair: return "Moderado"
+        case .serious: return "Elevado"
+        case .critical: return "Crítico"
+        @unknown default: return "Desconocido"
+        }
+    }
+
+    var powerIcon: String {
+        if isOnBattery {
+            guard let level = batteryLevel else { return "battery.50" }
+            switch level {
+            case 0..<10:   return "battery.0"
+            case 10..<30:  return "battery.25"
+            case 30..<60:  return "battery.50"
+            case 60..<90:  return "battery.75"
+            default:       return "battery.100"
+            }
+        }
+        return "bolt.fill"
+    }
+}
+
+// MARK: - System Load Reader
+
+@MainActor
+struct SystemLoadReader {
+    private static let hostPort = mach_host_self()
+    private static var previousTicks: host_cpu_load_info? = nil
+
+    static func cpuUsageDelta() -> Double {
+        var current = host_cpu_load_info()
+        var count   = mach_msg_type_number_t(
+            MemoryLayout<host_cpu_load_info>.stride / MemoryLayout<integer_t>.stride
+        )
+        let result = withUnsafeMutablePointer(to: &current) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics(hostPort, HOST_CPU_LOAD_INFO, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return 0 }
+        defer { previousTicks = current }
+        guard let prev = previousTicks else { return 0 }
+
+        let userDelta   = Double(current.cpu_ticks.0) - Double(prev.cpu_ticks.0)
+        let systemDelta = Double(current.cpu_ticks.1) - Double(prev.cpu_ticks.1)
+        let idleDelta   = Double(current.cpu_ticks.2) - Double(prev.cpu_ticks.2)
+        let niceDelta   = Double(current.cpu_ticks.3) - Double(prev.cpu_ticks.3)
+
+        let total = userDelta + systemDelta + idleDelta + niceDelta
+        guard total > 0 else { return 0 }
+
+        return (userDelta + systemDelta + niceDelta) / total
+    }
+
+    enum MemoryPressure: Int {
+        case normal   = 0
+        case warning  = 1
+        case critical = 2
+
+        var label: String {
+            switch self {
+            case .normal:   return "Normal"
+            case .warning:  return "Moderada"
+            case .critical: return "Crítica"
+            }
+        }
+    }
+
+    static func memoryPressure() -> MemoryPressure {
+        var stats = vm_statistics64()
+        var count = mach_msg_type_number_t(
+            MemoryLayout<vm_statistics64>.stride / MemoryLayout<integer_t>.stride
+        )
+        let result = withUnsafeMutablePointer(to: &stats) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                host_statistics64(hostPort, HOST_VM_INFO64, $0, &count)
+            }
+        }
+        guard result == KERN_SUCCESS else { return .normal }
+
+        let ins  = Double(stats.pageins)
+        let outs = Double(stats.pageouts)
+        guard ins > 0 else { return .normal }
+
+        switch outs / ins {
+        case 0..<0.15:   return .normal
+        case 0.15..<0.5: return .warning
+        default:         return .critical
+        }
+    }
+}
+
+// MARK: - Process Monitor Service
+
+struct ThermalContributor: Identifiable, Equatable, Sendable {
+    let processID: Int32
+    let bundleID: String?
+    let name: String
+    let cpuFraction: Double
+
+    var id: Int32 { processID }
+}
+
+@MainActor
+final class ProcessMonitorService: ObservableObject {
+    @Published var heavyProcessDetected: Bool = false
+    @Published var detectedProcessName: String? = nil
+    @Published private(set) var allActiveBundleIDs: [String] = []
+    @Published private(set) var activeAppNames: [String: String] = [:]
+    @Published private(set) var thermalContributors: [ThermalContributor] = []
+    var isPresentationActive = false {
+        didSet {
+            if isPresentationActive && shouldPublishContributors(latestContributors) {
+                thermalContributors = latestContributors
+            }
+        }
+    }
+    @Published var isEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(isEnabled, forKey: "appAwareEnabled")
+            if isEnabled {
+                startMonitoring()
+            } else {
+                stopMonitoring()
+                heavyProcessDetected = false
+                detectedProcessName  = nil
+                allActiveBundleIDs   = []
+                activeAppNames       = [:]
+                thermalContributors  = []
+            }
+        }
+    }
+
+    private struct CPUSample {
+        let totalTicks: UInt64
+        let timestamp: Date
+    }
+
+    private var cancellables = Set<AnyCancellable>()
+    private var watchedBundleIDs: [String: String] = [:]
+    private var previousCPUSamples: [pid_t: CPUSample] = [:]
+    private var latestContributors: [ThermalContributor] = []
+    private var smoothedCPUUsage: [String: Double] = [:]
+    private var heavyProcessIDs = Set<Int32>()
+
+    static let defaultHeavyBundleIDs: [String: String] = [
+        "com.apple.FinalCut":                    "Final Cut Pro",
+        "com.adobe.PremierePro":                 "Premiere Pro",
+        "com.adobe.AfterEffects":                "After Effects",
+        "com.blackmagic-design.DaVinciResolve":  "DaVinci Resolve",
+        "com.apple.compressor":                  "Compressor",
+        "com.apple.iMovieApp":                   "iMovie",
+        "net.maxon.cinema4d":                    "Cinema 4D",
+        "org.blenderfoundation.blender":         "Blender",
+        "com.autodesk.maya":                     "Maya",
+        "com.foundry.Modo":                      "Modo",
+        "com.chaos.vray":                        "V-Ray",
+        "com.apple.dt.Xcode":                    "Xcode",
+        "com.microsoft.VSCode":                  "Visual Studio Code",
+        "com.jetbrains.intellij":                "IntelliJ IDEA",
+        "com.jetbrains.CLion":                   "CLion",
+        "com.jetbrains.AppCode":                 "AppCode",
+        "com.jetbrains.PyCharm":                 "PyCharm",
+        "com.jetbrains.WebStorm":                "WebStorm",
+        "com.jetbrains.DataSpell":               "DataSpell",
+        "com.apple.Playgrounds":                 "Swift Playgrounds",
+        "com.lmstudio.app":                      "LM Studio",
+        "org.ollama.Ollama":                     "Ollama",
+        "com.jan.app":                           "Jan",
+        "ai.gpt4all.gpt4all":                    "GPT4All",
+        "com.stability.diffusion":               "DiffusionBee",
+        "com.valvesoftware.steam":               "Steam",
+        "com.epicgames.EpicGamesLauncher":       "Epic Games Launcher",
+        "com.PortingKit.app":                    "Porting Kit",
+        "org.ppsspp.ppsspp":                     "PPSSPP",
+        "com.adobe.Photoshop":                   "Photoshop",
+        "com.adobe.Lightroom":                   "Lightroom Classic",
+        "com.adobe.Illustrator":                 "Illustrator",
+        "com.adobe.InDesign":                    "InDesign",
+        "com.figma.Desktop":                     "Figma",
+        "com.sketch.app":                        "Sketch",
+        "com.docker.docker":                     "Docker Desktop",
+        "com.utmapp.UTM":                        "UTM",
+        "com.parallels.desktop.console":         "Parallels Desktop",
+        "com.vmware.fusion":                     "VMware Fusion",
+        "com.apple.logic10":                     "Logic Pro",
+        "com.ableton.live":                      "Ableton Live",
+        "com.steinberg.nuendo12":                "Nuendo",
+        "com.rogueamoeba.soundsource":            "SoundSource",
+        "org.jupyter.jupyterlab":                "JupyterLab",
+        "com.rstudio.RStudio":                   "RStudio",
+        "com.mathworks.matlab":                  "MATLAB",
+    ]
+
+    init() {
+        self.isEnabled = UserDefaults.standard.object(forKey: "appAwareEnabled") as? Bool ?? true
+        var apps = Self.defaultHeavyBundleIDs
+        if let data = UserDefaults.standard.data(forKey: "customWatchedApps"),
+           let savedCustom = try? JSONDecoder().decode([String: String].self, from: data) {
+            for (bundleID, name) in savedCustom {
+                apps[bundleID] = name
+            }
+        }
+        self.watchedBundleIDs = apps
+        if isEnabled { startMonitoring() }
+    }
+
+    func startMonitoring() {
+        stopMonitoring()
+        sampleProcessUsage()
+        let center = NSWorkspace.shared.notificationCenter
+        center.publisher(for: NSWorkspace.didLaunchApplicationNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.sampleProcessUsage() }
+            .store(in: &cancellables)
+
+        center.publisher(for: NSWorkspace.didTerminateApplicationNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.sampleProcessUsage() }
+            .store(in: &cancellables)
+
+        Timer.publish(every: 5, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in self?.sampleProcessUsage() }
+            .store(in: &cancellables)
+    }
+
+    func stopMonitoring() {
+        cancellables.removeAll()
+        previousCPUSamples.removeAll()
+        smoothedCPUUsage.removeAll()
+        heavyProcessIDs.removeAll()
+    }
+
+    private func sampleProcessUsage() {
+        let now = Date()
+        let ownPID = ProcessInfo.processInfo.processIdentifier
+        let running = NSWorkspace.shared.runningApplications.filter {
+            $0.isFinishedLaunching &&
+                !$0.isTerminated &&
+                $0.processIdentifier != ownPID
+        }
+
+        var nextSamples: [pid_t: CPUSample] = [:]
+        var nextSmoothedCPUUsage: [String: Double] = [:]
+        var assignedPIDs = Set<pid_t>()
+        var contributors: [ThermalContributor] = []
+
+        for app in running {
+            let rootPID = app.processIdentifier
+            let processTree = Self.processTree(rootPID: rootPID)
+            var cpuFraction = 0.0
+
+            for pid in processTree where assignedPIDs.insert(pid).inserted {
+                guard let currentTotal = Self.cumulativeCPUTimeTicks(for: pid) else {
+                    continue
+                }
+
+                if let previous = previousCPUSamples[pid] {
+                    cpuFraction += ProcessCPUUsagePolicy.fraction(
+                        previousTicks: previous.totalTicks,
+                        currentTicks: currentTotal,
+                        elapsed: now.timeIntervalSince(previous.timestamp)
+                    )
+                }
+                nextSamples[pid] = CPUSample(totalTicks: currentTotal, timestamp: now)
+            }
+
+            let bundleID = app.bundleIdentifier
+            let smoothingKey = bundleID ?? "pid:\(rootPID)"
+            let stableCPUFraction = ProcessCPUUsagePolicy.smoothed(
+                previous: smoothedCPUUsage[smoothingKey],
+                measurement: cpuFraction
+            )
+            nextSmoothedCPUUsage[smoothingKey] = stableCPUFraction
+
+            guard stableCPUFraction >= ProcessCPUUsagePolicy.visibleContributorThreshold else {
+                continue
+            }
+
+            let name = bundleID.flatMap { watchedBundleIDs[$0] }
+                ?? app.localizedName
+                ?? bundleID
+                ?? "PID \(rootPID)"
+            contributors.append(ThermalContributor(
+                processID: rootPID,
+                bundleID: bundleID,
+                name: name,
+                cpuFraction: stableCPUFraction
+            ))
+        }
+
+        previousCPUSamples = nextSamples
+        smoothedCPUUsage = nextSmoothedCPUUsage
+        contributors.sort { lhs, rhs in
+            if lhs.cpuFraction == rhs.cpuFraction {
+                return lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
+            }
+            return lhs.cpuFraction > rhs.cpuFraction
+        }
+
+        let visibleContributors = Array(contributors.prefix(3))
+        latestContributors = visibleContributors
+        if isPresentationActive && shouldPublishContributors(visibleContributors) {
+            thermalContributors = visibleContributors
+        }
+
+        let heavyContributors = contributors.filter {
+            ProcessCPUUsagePolicy.isHeavy(
+                cpuFraction: $0.cpuFraction,
+                isWatchedApp: $0.bundleID.map { watchedBundleIDs[$0] != nil } ?? false,
+                wasHeavy: heavyProcessIDs.contains($0.processID)
+            )
+        }
+        heavyProcessIDs = Set(heavyContributors.map(\.processID))
+        let found = heavyContributors.compactMap { contributor -> (bundleID: String, name: String)? in
+            guard let bundleID = contributor.bundleID else { return nil }
+            return (bundleID, contributor.name)
+        }
+        let wasDetected = heavyProcessDetected
+        let updatedBundleIDs = found.map(\.bundleID)
+        let updatedNames = Dictionary(
+            found.map { ($0.bundleID, $0.name) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let updatedDetectedName = heavyContributors.first?.name
+        if allActiveBundleIDs != updatedBundleIDs {
+            allActiveBundleIDs = updatedBundleIDs
+        }
+        if activeAppNames != updatedNames {
+            activeAppNames = updatedNames
+        }
+        if heavyProcessDetected != !heavyContributors.isEmpty {
+            heavyProcessDetected = !heavyContributors.isEmpty
+        }
+        if detectedProcessName != updatedDetectedName {
+            detectedProcessName = updatedDetectedName
+        }
+
+        if heavyProcessDetected && !wasDetected {
+            let names = heavyContributors.map(\.name).joined(separator: " + ")
+            AppLogger.learning.info("Demanding apps detected: \(names, privacy: .private)")
+        } else if !heavyProcessDetected && wasDetected {
+            AppLogger.learning.info("No demanding apps active")
+        }
+    }
+
+    private func shouldPublishContributors(_ updated: [ThermalContributor]) -> Bool {
+        guard thermalContributors.count == updated.count else { return true }
+        return zip(thermalContributors, updated).contains { previous, next in
+            previous.processID != next.processID ||
+                previous.bundleID != next.bundleID ||
+                previous.name != next.name ||
+                abs(previous.cpuFraction - next.cpuFraction) >= 0.02
+        }
+    }
+
+    nonisolated private static func processTree(rootPID: pid_t) -> [pid_t] {
+        var result: [pid_t] = []
+        var queue = [rootPID]
+        var visited = Set<pid_t>()
+
+        while let pid = queue.popLast(), result.count < 512 {
+            guard pid > 0, visited.insert(pid).inserted else { continue }
+            result.append(pid)
+            queue.append(contentsOf: childProcessIDs(of: pid))
+        }
+        return result
+    }
+
+    nonisolated private static func childProcessIDs(of parentPID: pid_t) -> [pid_t] {
+        var children = [pid_t](repeating: 0, count: 256)
+        let returnedCount = children.withUnsafeMutableBytes { buffer in
+            proc_listchildpids(parentPID, buffer.baseAddress, Int32(buffer.count))
+        }
+        guard returnedCount > 0 else { return [] }
+        let count = min(Int(returnedCount), children.count)
+        return children.prefix(count).filter { $0 > 0 }
+    }
+
+    nonisolated private static func cumulativeCPUTimeTicks(for pid: pid_t) -> UInt64? {
+        var info = proc_taskinfo()
+        let returnedBytes = withUnsafeMutablePointer(to: &info) {
+            proc_pidinfo(
+                pid,
+                PROC_PIDTASKINFO,
+                0,
+                $0,
+                Int32(MemoryLayout<proc_taskinfo>.size)
+            )
+        }
+        guard returnedBytes == MemoryLayout<proc_taskinfo>.size else { return nil }
+        let (total, overflow) = info.pti_total_user.addingReportingOverflow(info.pti_total_system)
+        return overflow ? nil : total
+    }
+
+    func addCustomApp(bundleID: String, name: String) {
+        watchedBundleIDs[bundleID] = name
+        saveCustomApps()
+        sampleProcessUsage()
+    }
+
+    func removeApp(bundleID: String) {
+        watchedBundleIDs.removeValue(forKey: bundleID)
+        saveCustomApps()
+        sampleProcessUsage()
+    }
+
+    private func saveCustomApps() {
+        let customApps = watchedBundleIDs.filter { Self.defaultHeavyBundleIDs[$0.key] == nil }
+        if let data = try? JSONEncoder().encode(customApps) {
+            UserDefaults.standard.set(data, forKey: "customWatchedApps")
+        }
+    }
+
+    var watchedApps: [(bundleID: String, name: String)] {
+        watchedBundleIDs.sorted { $0.value < $1.value }
+            .map { (bundleID: $0.key, name: $0.value) }
+    }
+}
+
+// MARK: - System Compatibility
+
+enum AppleSiliconGeneration: String, Codable, CaseIterable, Sendable {
+    case m1 = "M1"
+    case m2 = "M2"
+    case m3 = "M3"
+    case m4 = "M4"
+    case m5 = "M5"
+    case m6 = "M6"
+    case m7 = "M7"
+    case mSeries = "M-Series"
+    case a18Pro = "A18 Pro"
+    case unknown = "Apple Silicon desconocido"
+
+    static func detect(from brand: String) -> AppleSiliconGeneration {
+        let normalized = brand.uppercased()
+        if normalized.contains("M7") { return .m7 }
+        if normalized.contains("M6") { return .m6 }
+        if normalized.contains("M5") { return .m5 }
+        if normalized.contains("M4") { return .m4 }
+        if normalized.contains("M3") { return .m3 }
+        if normalized.contains("M2") { return .m2 }
+        if normalized.contains("M1") { return .m1 }
+        if normalized.contains("A18") { return .a18Pro }
+        if normalized.range(of: "\\bM[0-9]+\\b", options: .regularExpression) != nil {
+            return .mSeries
+        }
+        return .unknown
+    }
+}
+
+struct SystemCompatibilityReport: Codable, Sendable {
+    let modelIdentifier: String
+    let cpuBrand: String
+    let chipGeneration: AppleSiliconGeneration
+    let osVersion: String
+    let osMajorVersion: Int
+    let isSupportedOS: Bool
+    let isSupportedArchitecture: Bool
+    let status: String
+
+    static func current() -> SystemCompatibilityReport {
+        let process = ProcessInfo.processInfo
+        let version = process.operatingSystemVersion
+        let model = SystemHardware.sysctlString("hw.model") ?? "Desconocido"
+        let brand = SystemHardware.sysctlString("machdep.cpu.brand_string") ?? "Apple Silicon"
+        let generation = AppleSiliconGeneration.detect(from: brand)
+        let architectureSupported = SystemHardware.isArm64 && generation != .unknown
+        let osSupported = (26...27).contains(version.majorVersion)
+        let status: String
+        if osSupported && architectureSupported {
+            status = "Compatible: macOS \(version.majorVersion) · \(generation.rawValue)"
+        } else if !SystemHardware.isArm64 {
+            status = "Solo monitoreo: se requiere Apple Silicon"
+        } else if generation == .unknown {
+            status = "Hardware nuevo: diagnóstico recomendado antes del control"
+        } else {
+            status = "macOS fuera de la matriz validada 26–27"
+        }
+
+        return SystemCompatibilityReport(
+            modelIdentifier: model,
+            cpuBrand: brand,
+            chipGeneration: generation,
+            osVersion: process.operatingSystemVersionString,
+            osMajorVersion: version.majorVersion,
+            isSupportedOS: osSupported,
+            isSupportedArchitecture: architectureSupported,
+            status: status
+        )
+    }
+}
+
+enum SystemHardware {
+    nonisolated static var isArm64: Bool {
+#if arch(arm64)
+        true
+#else
+        false
+#endif
+    }
+
+    nonisolated static func sysctlString(_ name: String) -> String? {
+        var size = 0
+        guard sysctlbyname(name, nil, &size, nil, 0) == 0, size > 1 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname(name, &bytes, &size, nil, 0) == 0 else { return nil }
+        let content = bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+        return String(decoding: content, as: UTF8.self)
+    }
+}
