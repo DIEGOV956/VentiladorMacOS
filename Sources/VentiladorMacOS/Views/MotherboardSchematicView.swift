@@ -30,7 +30,7 @@ struct MotherboardSchematicView: View {
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(monitor.isConnected ? .green : .red)
             }
-            .padding(18)
+            .padding(16)
 
             Divider()
 
@@ -39,7 +39,10 @@ struct MotherboardSchematicView: View {
                 let height = geometry.size.height
                 let componentWidth = min(max(width * 0.135, 104), 150)
                 let componentHeight = min(max(height * 0.22, 84), 116)
-                let ambientTemperature = averageTemperature(for: .ambient)
+                let memoryTemperature = monitor.representativeTemperature(for: .memory)
+                let ssdTemperature = monitor.representativeTemperature(for: .ssd)
+                let batteryTemperature = monitor.representativeTemperature(for: .battery)
+                let ambientTemperature = monitor.representativeTemperature(for: .ambient)
                 let bottomRow = MotherboardBottomRowLayout(
                     availableWidth: width,
                     componentWidth: componentWidth,
@@ -49,63 +52,100 @@ struct MotherboardSchematicView: View {
                 ZStack {
                     ThermalTraceCanvas(
                         batteryXFraction: bottomRow.batteryCenterX / max(width, 1),
-                        ambientXFraction: bottomRow.ambientCenterX.map { $0 / max(width, 1) }
+                        ambientXFraction: bottomRow.ambientCenterX.map { $0 / max(width, 1) },
+                        hasAmbient: ambientTemperature != nil
                     )
 
-                    GlassEffectContainer(spacing: 18) {
-                        ZStack {
+                    ZStack {
                             if let leftFan = monitor.fans.first {
                                 FanMapNode(fan: leftFan)
                                     .frame(width: 104, height: 116)
-                                    .position(x: width * 0.09, y: height * 0.46)
+                                    .position(
+                                        x: width * MotherboardNodeGrid.leftFanX,
+                                        y: height * MotherboardNodeGrid.primaryY
+                                    )
+                            } else {
+                                FanMapPlaceholder(title: "FAN L")
+                                    .frame(width: 104, height: 116)
+                                    .position(
+                                        x: width * MotherboardNodeGrid.leftFanX,
+                                        y: height * MotherboardNodeGrid.primaryY
+                                    )
                             }
 
                             ComponentMapNode(
-                                title: "RAM",
+                                title: "MEMORIA UNIFICADA",
                                 category: .memory,
-                                temperature: averageTemperature(for: .memory)
+                                temperature: memoryTemperature
                             )
                             .frame(width: componentWidth, height: componentHeight)
-                            .position(x: width * 0.27, y: height * 0.29)
+                            .position(
+                                x: width * MotherboardNodeGrid.memoryX,
+                                y: height * MotherboardNodeGrid.secondaryY
+                            )
 
                             ComponentMapNode(
                                 title: "M-CHIP CPU",
                                 category: .cpu,
-                                temperature: averageTemperature(for: .cpu)
+                                temperature: monitor.representativeTemperature(for: .cpu)
                             )
                             .frame(width: componentWidth, height: componentHeight)
-                            .position(x: width * 0.43, y: height * 0.43)
+                            .position(
+                                x: width * MotherboardNodeGrid.cpuX,
+                                y: height * MotherboardNodeGrid.primaryY
+                            )
 
                             ComponentMapNode(
                                 title: "M-GPU",
                                 category: .gpu,
-                                temperature: averageTemperature(for: .gpu)
+                                temperature: monitor.representativeTemperature(for: .gpu)
                             )
                             .frame(width: componentWidth, height: componentHeight)
-                            .position(x: width * 0.60, y: height * 0.43)
+                            .position(
+                                x: width * MotherboardNodeGrid.gpuX,
+                                y: height * MotherboardNodeGrid.primaryY
+                            )
 
                             ComponentMapNode(
                                 title: "SSD",
                                 category: .ssd,
-                                temperature: averageTemperature(for: .ssd)
+                                temperature: ssdTemperature
                             )
                             .frame(width: componentWidth, height: componentHeight)
-                            .position(x: width * 0.76, y: height * 0.29)
+                            .position(
+                                x: width * MotherboardNodeGrid.ssdX,
+                                y: height * MotherboardNodeGrid.secondaryY
+                            )
+                            .help(
+                                ssdTemperature == nil
+                                    ? "Este Mac no publica un sensor SSD accesible mediante SMC; no es una falla de la unidad.".localized
+                                    : "Temperatura SSD".localized
+                            )
 
                             if monitor.fans.count > 1 {
                                 FanMapNode(fan: monitor.fans[1])
                                     .frame(width: 104, height: 116)
-                                    .position(x: width * 0.91, y: height * 0.46)
+                                    .position(
+                                        x: width * MotherboardNodeGrid.rightFanX,
+                                        y: height * MotherboardNodeGrid.primaryY
+                                    )
+                            } else {
+                                FanMapPlaceholder(title: "FAN R")
+                                    .frame(width: 104, height: 116)
+                                    .position(
+                                        x: width * MotherboardNodeGrid.rightFanX,
+                                        y: height * MotherboardNodeGrid.primaryY
+                                    )
                             }
 
                             ComponentMapNode(
                                 title: "BATERÍA",
                                 category: .battery,
-                                temperature: averageTemperature(for: .battery),
-                                horizontal: true
+                                temperature: batteryTemperature,
+                                horizontal: ambientTemperature == nil
                             )
                             .frame(width: bottomRow.batteryWidth, height: 78)
-                            .position(x: bottomRow.batteryCenterX, y: height * 0.76)
+                            .position(x: bottomRow.batteryCenterX, y: height * MotherboardNodeGrid.bottomY)
 
                             if let ambientTemperature, let ambientCenterX = bottomRow.ambientCenterX {
                                 ComponentMapNode(
@@ -114,23 +154,33 @@ struct MotherboardSchematicView: View {
                                     temperature: ambientTemperature
                                 )
                                 .frame(width: componentWidth, height: 78)
-                                .position(x: ambientCenterX, y: height * 0.76)
+                                .position(x: ambientCenterX, y: height * MotherboardNodeGrid.bottomY)
                             }
-                        }
                     }
+                    .frame(width: width, height: height)
                 }
-                .padding(12)
+                .padding(16)
             }
             .frame(minHeight: 390)
         }
         .accessibilityElement(children: .contain)
     }
 
-    private func averageTemperature(for category: SensorCategory) -> Double? {
-        let values = monitor.sensors.filter { $0.category == category }.map(\.temperature)
-        guard !values.isEmpty else { return nil }
-        return values.reduce(0, +) / Double(values.count)
-    }
+}
+
+enum MotherboardNodeGrid {
+    // Every pair adds up to 1.0, keeping the composition mirrored around
+    // the exact horizontal center regardless of window width.
+    static let leftFanX: CGFloat = 0.08
+    static let rightFanX: CGFloat = 0.92
+    static let memoryX: CGFloat = 0.26
+    static let ssdX: CGFloat = 0.74
+    static let cpuX: CGFloat = 0.41
+    static let gpuX: CGFloat = 0.59
+
+    static let secondaryY: CGFloat = 0.29
+    static let primaryY: CGFloat = 0.46
+    static let bottomY: CGFloat = 0.76
 }
 
 struct MotherboardBottomRowLayout: Sendable {
@@ -139,17 +189,25 @@ struct MotherboardBottomRowLayout: Sendable {
     let ambientCenterX: CGFloat?
     let separation: CGFloat
 
-    init(availableWidth: CGFloat, componentWidth: CGFloat, hasAmbient: Bool) {
+    init(
+        availableWidth: CGFloat,
+        componentWidth: CGFloat,
+        hasBattery: Bool = true,
+        hasAmbient: Bool
+    ) {
         separation = min(max(availableWidth * 0.035, 24), 40)
-        batteryWidth = hasAmbient
-            ? min(max(availableWidth * 0.32, 220), 340)
-            : min(max(availableWidth * 0.48, 250), 480)
+        batteryWidth = hasBattery
+            ? (hasAmbient
+                ? componentWidth
+                : min(max(availableWidth * 0.48, 250), 480))
+            : 0
 
-        let rowWidth = batteryWidth + (hasAmbient ? separation + componentWidth : 0)
+        let rowWidth = batteryWidth + (hasBattery && hasAmbient ? separation : 0) +
+            (hasAmbient ? componentWidth : 0)
         let leading = max((availableWidth - rowWidth) / 2, 12)
         batteryCenterX = leading + batteryWidth / 2
         ambientCenterX = hasAmbient
-            ? leading + batteryWidth + separation + componentWidth / 2
+            ? leading + batteryWidth + (hasBattery ? separation : 0) + componentWidth / 2
             : nil
     }
 
@@ -164,28 +222,27 @@ struct MotherboardBottomRowLayout: Sendable {
 private struct ThermalTraceCanvas: View {
     let batteryXFraction: CGFloat
     let ambientXFraction: CGFloat?
+    let hasAmbient: Bool
 
     var body: some View {
         Canvas { context, size in
             var mainTrace = Path()
-            mainTrace.move(to: CGPoint(x: size.width * 0.12, y: size.height * 0.46))
-            mainTrace.addLine(to: CGPoint(x: size.width * 0.27, y: size.height * 0.46))
-            mainTrace.addLine(to: CGPoint(x: size.width * 0.36, y: size.height * 0.43))
-            mainTrace.addLine(to: CGPoint(x: size.width * 0.67, y: size.height * 0.43))
-            mainTrace.addLine(to: CGPoint(x: size.width * 0.76, y: size.height * 0.46))
-            mainTrace.addLine(to: CGPoint(x: size.width * 0.88, y: size.height * 0.46))
+            mainTrace.move(to: CGPoint(x: size.width * 0.13, y: size.height * MotherboardNodeGrid.primaryY))
+            mainTrace.addLine(to: CGPoint(x: size.width * 0.87, y: size.height * MotherboardNodeGrid.primaryY))
 
             var branches = Path()
-            branches.move(to: CGPoint(x: size.width * 0.27, y: size.height * 0.42))
-            branches.addLine(to: CGPoint(x: size.width * 0.27, y: size.height * 0.34))
-            branches.move(to: CGPoint(x: size.width * 0.76, y: size.height * 0.42))
-            branches.addLine(to: CGPoint(x: size.width * 0.76, y: size.height * 0.34))
-            branches.move(to: CGPoint(x: size.width * 0.51, y: size.height * 0.50))
-            branches.addLine(to: CGPoint(x: size.width * 0.51, y: size.height * 0.62))
+            branches.move(to: CGPoint(x: size.width * MotherboardNodeGrid.memoryX, y: size.height * 0.42))
+            branches.addLine(to: CGPoint(x: size.width * MotherboardNodeGrid.memoryX, y: size.height * 0.35))
+            branches.move(to: CGPoint(x: size.width * MotherboardNodeGrid.ssdX, y: size.height * 0.42))
+            branches.addLine(to: CGPoint(x: size.width * MotherboardNodeGrid.ssdX, y: size.height * 0.35))
+
+            branches.move(to: CGPoint(x: size.width * 0.50, y: size.height * 0.52))
+            branches.addLine(to: CGPoint(x: size.width * 0.50, y: size.height * 0.62))
             branches.addLine(to: CGPoint(x: size.width * batteryXFraction, y: size.height * 0.70))
-            if let ambientXFraction {
-                branches.move(to: CGPoint(x: size.width * 0.60, y: size.height * 0.50))
-                branches.addLine(to: CGPoint(x: size.width * 0.60, y: size.height * 0.61))
+
+            if hasAmbient, let ambientXFraction {
+                branches.move(to: CGPoint(x: size.width * MotherboardNodeGrid.gpuX, y: size.height * 0.52))
+                branches.addLine(to: CGPoint(x: size.width * MotherboardNodeGrid.gpuX, y: size.height * 0.61))
                 branches.addLine(to: CGPoint(x: size.width * ambientXFraction, y: size.height * 0.70))
             }
 
@@ -268,8 +325,8 @@ private struct ComponentMapNode: View {
                     .foregroundStyle(.secondary)
             }
         } else {
-            Text("N/D")
-                .font(.headline)
+            Text("No expuesto".localized)
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
         }
     }
@@ -281,6 +338,36 @@ private struct ComponentMapNode: View {
         case ..<88: .orange
         default: .red
         }
+    }
+}
+
+private struct FanMapPlaceholder: View {
+    let title: String
+
+    var body: some View {
+        VStack(spacing: 7) {
+            Image(systemName: "fan")
+                .resizable()
+                .scaledToFit()
+                .frame(width: 38, height: 38)
+                .foregroundStyle(.secondary)
+
+            Text(title)
+                .font(.caption2.weight(.bold))
+                .foregroundStyle(.secondary)
+
+            Text("No expuesto".localized)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .glassEffect(
+            .regular.tint(Color.secondary.opacity(0.06)),
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .accessibilityElement(children: .combine)
     }
 }
 

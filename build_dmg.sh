@@ -1,14 +1,17 @@
 #!/bin/bash
-# macOS 26–27 package. Developer ID builds fail closed unless every
+# macOS 27 Apple Silicon package. Developer ID builds fail closed unless every
 # signing, notarization, and signed-update input is present.
 
 set -euo pipefail
 
-APP_VERSION="${APP_VERSION:-3.2.1}"
-BUILD_NUMBER="${BUILD_NUMBER:-321}"
+APP_VERSION="${APP_VERSION:-3.3.4}"
+BUILD_NUMBER="${BUILD_NUMBER:-334}"
+BUILD_DATE_ISO="${BUILD_DATE_ISO:-$(date +%F)}"
 PUBLIC_RELEASE="${PUBLIC_RELEASE:-0}"
 BUNDLE_ID="${BUNDLE_ID:-com.teamstat.VentiladorMacOS}"
 HELPER_NAME="${BUNDLE_ID}.helper"
+LEGACY_HELPER_NAME="com.diogo.VentiladorMacOS.helper"
+LEGACY_HELPER_NAME_2="com.diegoverdezoto.VentiladorMacOS.helper"
 CODESIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
 DEVELOPER_TEAM_ID="${DEVELOPER_TEAM_ID:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
@@ -17,7 +20,7 @@ UPDATE_PUBLIC_KEY_BASE64="${UPDATE_PUBLIC_KEY_BASE64:-}"
 UPDATE_PRIVATE_KEY_PATH="${UPDATE_PRIVATE_KEY_PATH:-}"
 UPDATE_DOWNLOAD_URL="${UPDATE_DOWNLOAD_URL:-}"
 UPDATE_MANIFEST_OUTPUT="${UPDATE_MANIFEST_OUTPUT:-VentiladorMacOS-update.json}"
-UPDATE_RELEASE_NOTES="${UPDATE_RELEASE_NOTES:-Ventilador macOS ${APP_VERSION}: aislamiento SMC durante cambios de corriente, publicación Apple Silicon y mejoras de seguridad.}"
+UPDATE_RELEASE_NOTES="${UPDATE_RELEASE_NOTES:-Ventilador macOS ${APP_VERSION}: aprendizaje persistente con respaldo, historial inteligente verificable y menor consumo en segundo plano.}"
 
 if [ -z "${DEVELOPER_DIR:-}" ]; then
     if [ -d "/Applications/Xcode-beta.app/Contents/Developer" ]; then
@@ -27,7 +30,16 @@ if [ -z "${DEVELOPER_DIR:-}" ]; then
     fi
 fi
 export DEVELOPER_DIR
-export MACOSX_DEPLOYMENT_TARGET=26.0
+export MACOSX_DEPLOYMENT_TARGET=27.0
+BUILD_SOURCE_ROOT="$(pwd -P)"
+SWIFT_PRIVACY_FLAGS=(
+    -Xswiftc -debug-prefix-map
+    -Xswiftc "${BUILD_SOURCE_ROOT}=VentiladorMacOS"
+    -Xswiftc -file-prefix-map
+    -Xswiftc "${BUILD_SOURCE_ROOT}=VentiladorMacOS"
+    -Xcc "-fdebug-prefix-map=${BUILD_SOURCE_ROOT}=VentiladorMacOS"
+    -Xcc "-ffile-prefix-map=${BUILD_SOURCE_ROOT}=VentiladorMacOS"
+)
 
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
 if [[ "$SDK_VERSION" != 27.* ]]; then
@@ -57,7 +69,8 @@ SWIFT_SCRATCH="/tmp/VentiladorMacOSSwiftBuild"
 rm -rf "$SWIFT_SCRATCH"
 xcrun swift build -c release --disable-sandbox --scratch-path "$SWIFT_SCRATCH" \
     -Xswiftc -strict-concurrency=complete \
-    -Xswiftc -warn-concurrency
+    -Xswiftc -warn-concurrency \
+    "${SWIFT_PRIVACY_FLAGS[@]}"
 BIN_DIR="$(xcrun swift build -c release --scratch-path "$SWIFT_SCRATCH" --show-bin-path)"
 
 if [ -n "$UPDATE_PRIVATE_KEY_PATH" ]; then
@@ -75,6 +88,8 @@ FINAL_DMG="${FINAL_DMG:-$(pwd)/VentiladorMacOS-${APP_VERSION}-AppleSilicon.dmg}"
 APP_BUNDLE="$TEMP_DIR/VentiladorMacOS.app"
 HELPER_PATH="$APP_BUNDLE/Contents/Library/HelperTools/$HELPER_NAME"
 DAEMON_PLIST="$APP_BUNDLE/Contents/Library/LaunchDaemons/$HELPER_NAME.plist"
+LEGACY_DAEMON_PLIST="$APP_BUNDLE/Contents/Library/LaunchDaemons/$LEGACY_HELPER_NAME.plist"
+LEGACY_DAEMON_PLIST_2="$APP_BUNDLE/Contents/Library/LaunchDaemons/$LEGACY_HELPER_NAME_2.plist"
 
 rm -rf "$TEMP_DIR"
 mkdir -p "$TEMP_DIR/dmg_source"
@@ -88,8 +103,15 @@ cp "$BIN_DIR/VentiladorSMCHelper" "$HELPER_PATH"
 chmod 755 "$APP_BUNDLE/Contents/MacOS/VentiladorMacOS" "$HELPER_PATH"
 
 for executable in "$APP_BUNDLE/Contents/MacOS/VentiladorMacOS" "$HELPER_PATH"; do
+    # Swift release binaries retain STABS source paths unless their debug
+    # symbols are stripped. Public packages must not reveal the build account.
+    strip -S "$executable"
     if [ "$(lipo -archs "$executable")" != "arm64" ]; then
         echo "❌ Public package must contain native arm64 executables: $executable"
+        exit 1
+    fi
+    if /usr/bin/grep -a -F -q "$BUILD_SOURCE_ROOT" "$executable"; then
+        echo "❌ Public package contains the local source path: $executable"
         exit 1
     fi
 done
@@ -121,9 +143,10 @@ cat <<EOF > "$APP_BUNDLE/Contents/Info.plist"
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>${APP_VERSION}</string>
 <key>CFBundleVersion</key><string>${BUILD_NUMBER}</string>
+<key>VentiladorBuildDateISO</key><string>${BUILD_DATE_ISO}</string>
 <key>CFBundleGetInfoString</key><string>Ventilador macOS ${APP_VERSION} · Diego Verdezoto · Team STAT</string>
 <key>NSHumanReadableCopyright</key><string>Copyright © 2026 Diego Verdezoto and Team STAT</string>
-<key>LSMinimumSystemVersion</key><string>26.0</string>
+<key>LSMinimumSystemVersion</key><string>27.0</string>
 <key>LSArchitecturePriority</key><array><string>arm64</string></array>
 <key>LSRequiresNativeExecution</key><true/>
 <key>LSUIElement</key><true/>
@@ -151,7 +174,33 @@ cat <<EOF > "$DAEMON_PLIST"
 </dict></plist>
 EOF
 
-plutil -lint "$APP_BUNDLE/Contents/Info.plist" "$DAEMON_PLIST"
+# Migration-only descriptor. The app never registers this service; it is
+# included so SMAppService can identify and unregister the obsolete v3.1 label.
+cat <<EOF > "$LEGACY_DAEMON_PLIST"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${LEGACY_HELPER_NAME}</string>
+<key>BundleProgram</key><string>Contents/Library/HelperTools/${HELPER_NAME}</string>
+<key>AssociatedBundleIdentifiers</key><array><string>${BUNDLE_ID}</string></array>
+<key>MachServices</key><dict><key>${LEGACY_HELPER_NAME}</key><true/></dict>
+<key>RunAtLoad</key><false/>
+</dict></plist>
+EOF
+
+cat <<EOF > "$LEGACY_DAEMON_PLIST_2"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${LEGACY_HELPER_NAME_2}</string>
+<key>BundleProgram</key><string>Contents/Library/HelperTools/${HELPER_NAME}</string>
+<key>AssociatedBundleIdentifiers</key><array><string>${BUNDLE_ID}</string></array>
+<key>MachServices</key><dict><key>${LEGACY_HELPER_NAME_2}</key><true/></dict>
+<key>RunAtLoad</key><false/>
+</dict></plist>
+EOF
+
+plutil -lint "$APP_BUNDLE/Contents/Info.plist" "$DAEMON_PLIST" "$LEGACY_DAEMON_PLIST" "$LEGACY_DAEMON_PLIST_2"
 xattr -cr "$APP_BUNDLE"
 
 echo "🔏 Signing privileged helper, then the containing app..."
@@ -195,7 +244,7 @@ if [ -n "$UPDATE_PRIVATE_KEY_PATH" ]; then
         "$UPDATE_MANIFEST_OUTPUT" \
         "$APP_VERSION" \
         "$BUILD_NUMBER" \
-        "26" \
+        "27" \
         "$UPDATE_DOWNLOAD_URL" \
         "$DMG_SHA256" \
         "$PUBLISHED_AT" \
@@ -203,9 +252,12 @@ if [ -n "$UPDATE_PRIVATE_KEY_PATH" ]; then
 fi
 
 mv "$WORK_DMG" "$FINAL_DMG"
+FINAL_DMG_SHA256="$(shasum -a 256 "$FINAL_DMG" | awk '{print $1}')"
+printf '%s  %s\n' "$FINAL_DMG_SHA256" "$(basename "$FINAL_DMG")" > SHA256SUMS.txt
 rm -rf "$TEMP_DIR"
 rm -rf "$SWIFT_SCRATCH"
 echo "✅ DMG: $FINAL_DMG"
+echo "✅ SHA-256: $FINAL_DMG_SHA256"
 if [ -f "$UPDATE_MANIFEST_OUTPUT" ]; then
     echo "✅ Signed update manifest: $(pwd)/$UPDATE_MANIFEST_OUTPUT"
 fi

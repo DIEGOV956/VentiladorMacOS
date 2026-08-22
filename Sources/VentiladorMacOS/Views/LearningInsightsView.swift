@@ -22,6 +22,11 @@ struct LearningInsightsView: View {
         ScrollView {
             VStack(spacing: 14) {
                 headerCard
+                persistenceHealthCard
+                if engine.learningActivity.isObserving {
+                    activeObservationCard
+                }
+                neuralBrainCard
                 modelTransparencyCard
                 if let pred = engine.activePrediction, pred.shouldActNow {
                     activePredictionCard(pred)
@@ -43,6 +48,90 @@ struct LearningInsightsView: View {
         }
     }
 
+    private var persistenceHealthCard: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("Memoria del aprendizaje".localized, systemImage: "externaldrive.badge.checkmark")
+                    .font(.caption.bold())
+                Spacer()
+                Label(
+                    engine.persistenceIssue == nil ? "Protegida".localized : "Revisar".localized,
+                    systemImage: engine.persistenceIssue == nil ? "checkmark.shield.fill" : "exclamationmark.triangle.fill"
+                )
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(engine.persistenceIssue == nil ? .green : .orange)
+            }
+
+            HStack(spacing: 14) {
+                if let savedAt = engine.lastSavedAt {
+                    Label("Guardado %@".localized(savedAt.formatted(date: .abbreviated, time: .shortened)), systemImage: "clock")
+                } else {
+                    Label("Se guardará con la primera muestra".localized, systemImage: "hourglass")
+                }
+                Label(
+                    engine.hasLearningBackup ? "Copia de seguridad disponible".localized : "Preparando copia de seguridad".localized,
+                    systemImage: engine.hasLearningBackup ? "doc.on.doc.fill" : "doc.badge.clock"
+                )
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if let issue = engine.persistenceIssue {
+                Text(issue.localized)
+                    .font(.caption2)
+                    .foregroundStyle(.orange)
+            } else {
+                Text("Los perfiles, la regresión y el ajuste PID se validan antes de cargar y conservan automáticamente una generación anterior.".localized)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(12)
+        .background(.green.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12)
+                .strokeBorder(.green.opacity(0.18), lineWidth: 0.8)
+        }
+    }
+
+    private var activeObservationCard: some View {
+        let activity = engine.learningActivity
+        let names = activity.appNames.joined(separator: " + ")
+        let elapsedMinutes = Int(activity.longestObservationDuration / 60)
+        let remainingMinutes = max(Int(ceil(activity.secondsUntilNextCheckpoint / 60)), 1)
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                Label("Aprendiendo ahora".localized, systemImage: "waveform.path.ecg")
+                    .font(.caption.bold())
+                    .foregroundStyle(.cyan)
+                Spacer()
+                Text("%d %%".localized(Int(activity.progressToNextCheckpoint * 100)))
+                    .font(.caption.monospacedDigit().bold())
+                    .foregroundStyle(.cyan)
+            }
+
+            Text(names)
+                .font(.system(size: 13, weight: .semibold))
+
+            ProgressView(value: activity.progressToNextCheckpoint)
+                .tint(.cyan)
+
+            Text("%d min observados · guardará una muestra continua en %d min".localized(
+                elapsedMinutes,
+                remainingMinutes
+            ))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Text("Si la carga termina antes, la observación se guarda desde los 15 segundos. Durante usos largos el modelo consolida una muestra cada cinco minutos y continúa aprendiendo.".localized)
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+        }
+        .padding(14)
+        .glassEffect(.regular.tint(.cyan.opacity(0.10)), in: RoundedRectangle(cornerRadius: 12))
+    }
+
     // MARK: - Tarjeta de Encabezado
 
     private var headerCard: some View {
@@ -57,11 +146,11 @@ struct LearningInsightsView: View {
                 let appCount  = engine.profiledAppCount
                 let sessCount = engine.totalSessionsLearned
                 if langManager.currentLanguage == .en {
-                    Text("\(appCount) profiled app\(appCount == 1 ? "" : "s") · \(sessCount) real session\(sessCount == 1 ? "" : "s")")
+                    Text("\(appCount) profiled app\(appCount == 1 ? "" : "s") · \(sessCount) real observation\(sessCount == 1 ? "" : "s")")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("\(appCount) app\(appCount == 1 ? "" : "s") perfiladas · \(sessCount) sesiones reales")
+                    Text("\(appCount) app\(appCount == 1 ? "" : "s") perfiladas · \(sessCount) observaciones reales")
                         .font(.system(size: 12))
                         .foregroundStyle(.secondary)
                 }
@@ -76,6 +165,57 @@ struct LearningInsightsView: View {
         }
         .padding(14)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var neuralBrainCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Red Neuronal Térmica On-Device (IA)".localized, systemImage: "brain.filled.head.profile")
+                    .font(.caption.bold())
+                    .foregroundStyle(.cyan)
+                Spacer()
+                Text("%d %% Confianza IA".localized(engine.neuralConfidencePercent))
+                    .font(.caption.monospacedDigit().bold())
+                    .foregroundStyle(.cyan)
+            }
+
+            if let workload = engine.neuralBrain.currentWorkload {
+                HStack(spacing: 8) {
+                    Image(systemName: workload.category.icon)
+                        .foregroundStyle(workload.category.badgeColor)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(workload.category.rawValue)
+                            .font(.system(size: 12, weight: .bold))
+                        Text(workload.reason)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Text("Auto-Detectado".localized)
+                        .font(.system(size: 9, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(workload.category.badgeColor.opacity(0.15), in: Capsule())
+                        .foregroundStyle(workload.category.badgeColor)
+                }
+                .padding(10)
+                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 8))
+            }
+
+            HStack {
+                Label("%d pasadas neuronales".localized(engine.neuralBrain.neuralNetwork.trainingSampleCount), systemImage: "network")
+                Spacer()
+                Label("Precisión: %@".localized(engine.neuralBrain.rmseDisplay), systemImage: "target")
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            Text("Perceptrón multicapa (MLP) con activación GELU entrenado localmente. Modela patrones térmicos y acoplamiento CPU/GPU en tiempo real sin nube ni telemetría.".localized)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .padding(14)
+        .glassEffect(.regular.tint(.cyan.opacity(0.08)), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private var modelTransparencyCard: some View {
@@ -307,7 +447,7 @@ struct LearningInsightsView: View {
             Text("Sin datos aprendidos aún".localized)
                 .font(.headline)
                 .foregroundStyle(.secondary)
-            Text("Activa el modo Inteligente y usa apps demandantes como Xcode, Blender, Final Cut o LM Studio. Tras tres sesiones reales de al menos 15 segundos, el modelo podrá actuar con una confianza inicial verificable.".localized)
+            Text("Activa el modo Inteligente y usa apps demandantes como Xcode, Blender, Final Cut o LM Studio. El modelo guarda una observación cuando termina la carga y, durante usos largos, cada cinco minutos. Tras tres observaciones podrá actuar con una confianza inicial verificable.".localized)
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .multilineTextAlignment(.center)

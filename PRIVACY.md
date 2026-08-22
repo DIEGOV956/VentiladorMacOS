@@ -1,6 +1,6 @@
 # Privacidad
 
-Ventilador macOS está diseñado para funcionar localmente y sin cuentas de usuario.
+Política revisada para **Ventilador macOS 3.3.4** el **21 de agosto de 2026**. La app está diseñada para funcionar localmente y sin cuentas de usuario.
 
 ## Datos procesados
 
@@ -11,7 +11,7 @@ La app puede procesar en el propio Mac:
 - nombres e identificadores de aplicaciones demandantes mientras el monitoreo consciente de apps está activado. Esta función está activa inicialmente, incluye una lista local de apps conocidas y también puede detectar otras apps que superen el umbral de CPU; puede desactivarse desde Ajustes;
 - perfiles, curvas, estadísticas agregadas e historial térmico.
 
-Los perfiles por aplicación solo se conservan después de detectar una sesión demandante suficiente para el aprendizaje. Estos datos se guardan en `~/Library/Application Support/VentiladorMacOS/` y en las preferencias locales de la aplicación. Los archivos privados usan permisos restringidos cuando el sistema de archivos lo permite.
+Los perfiles por aplicación solo se conservan después de detectar una sesión demandante suficiente para el aprendizaje. El archivo principal conserva una copia local de la generación anterior y una línea de tiempo limitada de observaciones, predicciones y decisiones agregadas. Estos datos se guardan en `~/Library/Application Support/VentiladorMacOS/` y en las preferencias locales de la aplicación. Los archivos privados usan permisos restringidos cuando el sistema de archivos lo permite.
 
 ## Datos que no se recopilan
 

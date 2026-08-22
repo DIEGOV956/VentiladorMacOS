@@ -46,17 +46,26 @@ actor SupportPackageBuilder {
         historyStore: PersistentThermalHistory,
         destination: URL
     ) async throws {
-        let root = FileManager.default.temporaryDirectory
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
             .appendingPathComponent("VentiladorSupport-\(UUID().uuidString)", isDirectory: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fileManager.removeItem(at: root) }
+        try fileManager.createDirectory(
+            at: root,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try fileManager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: root.path)
 
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
         let diagnostics = try encoder.encode(report)
-        try diagnostics.write(to: root.appendingPathComponent("diagnostico.json"), options: .atomic)
-        try await historyStore.export(to: root.appendingPathComponent("historial-termico.csv"))
+        let diagnosticsURL = root.appendingPathComponent("diagnostico.json")
+        let historyURL = root.appendingPathComponent("historial-termico.csv")
+        let readmeURL = root.appendingPathComponent("LEEME.txt")
+        try diagnostics.write(to: diagnosticsURL, options: .atomic)
+        try await historyStore.export(to: historyURL)
 
         let readme = """
         Paquete de soporte de Ventilador macOS
@@ -65,10 +74,13 @@ actor SupportPackageBuilder {
         No contiene documentos, contenido de ventanas, pulsaciones, audio, cámara ni contraseñas.
         Revise los archivos antes de compartirlos.
         """
-        try Data(readme.utf8).write(to: root.appendingPathComponent("LEEME.txt"), options: .atomic)
+        try Data(readme.utf8).write(to: readmeURL, options: .atomic)
+        for fileURL in [diagnosticsURL, historyURL, readmeURL] {
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        }
 
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try FileManager.default.removeItem(at: destination)
+        if fileManager.fileExists(atPath: destination.path) {
+            try fileManager.removeItem(at: destination)
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
@@ -78,5 +90,6 @@ actor SupportPackageBuilder {
         guard process.terminationStatus == 0 else {
             throw CocoaError(.fileWriteUnknown)
         }
+        try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
     }
 }

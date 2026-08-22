@@ -8,6 +8,16 @@ struct PersistentThermalSnapshot: Sendable {
     let fans: [Fan]
 }
 
+struct PersistentThermalRecord: Sendable {
+    let timestamp: Date
+    let composite: Double
+    let maximum: Double
+    let categoryTemperatures: [SensorCategory: Double]
+    let averageActualRPM: Double?
+    let averageTargetRPM: Double?
+    let fanModes: [String]
+}
+
 actor PersistentThermalHistory {
     static let shared = PersistentThermalHistory()
 
@@ -51,6 +61,36 @@ actor PersistentThermalHistory {
             try FileManager.default.removeItem(at: destination)
         }
         try FileManager.default.copyItem(at: fileURL, to: destination)
+    }
+
+    /// Reads only the tail of the CSV. This makes the 24-hour dashboard and
+    /// historical intelligence inexpensive even after months of samples.
+    func recentRecords(
+        since cutoff: Date,
+        limit: Int = 20_000,
+        maximumBytes: Int = 8 * 1024 * 1024
+    ) throws -> [PersistentThermalRecord] {
+        guard limit > 0, maximumBytes > 0 else { return [] }
+        try prepareFileIfNeeded()
+        let handle = try FileHandle(forReadingFrom: fileURL)
+        defer { try? handle.close() }
+        let endOffset = try handle.seekToEnd()
+        let byteCount = UInt64(maximumBytes)
+        let startOffset = endOffset > byteCount ? endOffset - byteCount : 0
+        try handle.seek(toOffset: startOffset)
+        let data = try handle.readToEnd() ?? Data()
+        guard !data.isEmpty else { return [] }
+
+        var lines = String(decoding: data, as: UTF8.self)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+        if startOffset > 0, !lines.isEmpty {
+            // The first line may begin in the middle of a CSV record.
+            lines.removeFirst()
+        }
+
+        return lines.suffix(limit).compactMap { line in
+            Self.parseRecord(String(line), cutoff: cutoff)
+        }
     }
 
     func diagnostics() -> [String: String] {
@@ -117,22 +157,74 @@ actor PersistentThermalHistory {
     }
 
     private func pruneExpiredRows(now: Date) throws {
-        guard let text = try? String(contentsOf: fileURL, encoding: .utf8) else { return }
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
-        guard let header = lines.first else { return }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: fileURL.path) else { return }
+        let tmpURL = fileURL.appendingPathExtension("prune")
+        defer { try? fm.removeItem(at: tmpURL) }
+
+        guard let readHandle = FileHandle(forReadingAtPath: fileURL.path) else { return }
+        defer { readHandle.closeFile() }
+
+        fm.createFile(atPath: tmpURL.path, contents: nil)
+        guard let writeHandle = FileHandle(forWritingAtPath: tmpURL.path) else { return }
+        defer { writeHandle.closeFile() }
+
         let cutoff = now.addingTimeInterval(-retention)
-        let retained = lines.dropFirst().filter { line in
-            guard let first = line.split(separator: ",", maxSplits: 1).first,
-                  let date = try? Self.isoStyle.parse(
-                    String(first).replacingOccurrences(of: "\"", with: "")
-                  ) else {
-                return false
+        let chunkSize = 64 * 1024 // 64 KB chunks
+        var residual = Data()
+        var isFirstLine = true
+        var rowsWritten = 0
+
+        while true {
+            let chunk = readHandle.readData(ofLength: chunkSize)
+            if chunk.isEmpty && residual.isEmpty { break }
+            var working = residual + chunk
+            residual = Data()
+
+            while let newlineRange = working.range(of: Data("\n".utf8)) {
+                let lineData = working[working.startIndex..<newlineRange.lowerBound]
+                working = working[newlineRange.upperBound...]
+
+                guard let lineStr = String(data: Data(lineData), encoding: .utf8) else { continue }
+
+                if isFirstLine {
+                    // Always keep header
+                    writeHandle.write(Data((lineStr + "\n").utf8))
+                    isFirstLine = false
+                    continue
+                }
+
+                // Parse date from first CSV column
+                let first = lineStr.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                let cleaned = first.replacingOccurrences(of: "\"", with: "")
+                guard let date = try? Self.isoStyle.parse(cleaned),
+                      date >= cutoff else { continue }
+
+                rowsWritten += 1
+                if rowsWritten > maximumRows { continue }
+                writeHandle.write(Data((lineStr + "\n").utf8))
             }
-            return date >= cutoff
+
+            if chunk.isEmpty {
+                // Process any remaining data without newline
+                if !working.isEmpty, let lineStr = String(data: Data(working), encoding: .utf8), !lineStr.isEmpty {
+                    if !isFirstLine {
+                        let first = lineStr.split(separator: ",", maxSplits: 1).first.map(String.init) ?? ""
+                        let cleaned = first.replacingOccurrences(of: "\"", with: "")
+                        if let date = try? Self.isoStyle.parse(cleaned), date >= cutoff, rowsWritten < maximumRows {
+                            writeHandle.write(Data((lineStr + "\n").utf8))
+                        }
+                    }
+                }
+                break
+            } else {
+                residual = Data(working)
+            }
         }
-        let bounded = retained.suffix(maximumRows)
-        let output = ([String(header)] + bounded.map(String.init)).joined(separator: "\n") + "\n"
-        try Data(output.utf8).write(to: fileURL, options: .atomic)
+
+        writeHandle.closeFile()
+        readHandle.closeFile()
+        _ = try fm.replaceItemAt(fileURL, withItemAt: tmpURL)
     }
 
     private static func number(_ value: Double?) -> String {
@@ -143,6 +235,54 @@ actor PersistentThermalHistory {
     private static func escape(_ value: String) -> String {
         guard value.contains(",") || value.contains("\"") || value.contains("\n") else { return value }
         return "\"" + value.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+    }
+
+    private static func parseRecord(_ line: String, cutoff: Date) -> PersistentThermalRecord? {
+        guard !line.hasPrefix("timestamp,"),
+              !line.contains("\"") else { return nil }
+        let columns = line.split(separator: ",", omittingEmptySubsequences: false)
+        let requiredColumns = 3 + SensorCategory.allCases.count
+        guard columns.count >= requiredColumns,
+              let timestamp = try? isoStyle.parse(String(columns[0])),
+              timestamp >= cutoff,
+              let composite = Double(columns[1]),
+              let maximum = Double(columns[2]),
+              composite.isFinite,
+              maximum.isFinite else { return nil }
+
+        var categoryTemperatures: [SensorCategory: Double] = [:]
+        for (offset, category) in SensorCategory.allCases.enumerated() {
+            if let value = Double(columns[3 + offset]), value.isFinite {
+                categoryTemperatures[category] = value
+            }
+        }
+        let averageActualRPM = averagePipeSeparatedNumbers(
+            columns.count > requiredColumns ? String(columns[requiredColumns]) : ""
+        )
+        let averageTargetRPM = averagePipeSeparatedNumbers(
+            columns.count > requiredColumns + 1 ? String(columns[requiredColumns + 1]) : ""
+        )
+        let fanModes = columns.count > requiredColumns + 2
+            ? String(columns[requiredColumns + 2]).split(separator: "|").map(String.init)
+            : []
+        return PersistentThermalRecord(
+            timestamp: timestamp,
+            composite: composite,
+            maximum: maximum,
+            categoryTemperatures: categoryTemperatures,
+            averageActualRPM: averageActualRPM,
+            averageTargetRPM: averageTargetRPM,
+            fanModes: fanModes
+        )
+    }
+
+    private static func averagePipeSeparatedNumbers(_ raw: String) -> Double? {
+        let values = raw.split(separator: "|").compactMap { value -> Double? in
+            guard let number = Double(value), number.isFinite, number >= 0 else { return nil }
+            return number
+        }
+        guard !values.isEmpty else { return nil }
+        return values.reduce(0, +) / Double(values.count)
     }
 
     private static let isoStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)

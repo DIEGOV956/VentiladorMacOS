@@ -1,5 +1,67 @@
 # Cambios
 
+## 3.3.4 — 21 de agosto de 2026
+
+- Aísla por completo `--ui-preview`: ya no carga el aprendizaje personal ni activa el monitoreo de procesos, y usa métricas sintéticas deterministas para capturas y videos reproducibles.
+- Completa los rótulos ingleses del panel neuronal, los sensores de demostración y la accesibilidad del selector de vistas.
+- Añade cuatro capturas públicas actualizadas y un video H.264 de 14 segundos para GitHub y r/macapps.
+- Centra el selector principal en ventanas amplias y conserva una distribución compacta sin solapamientos en anchos reducidos.
+- Unifica los márgenes de la barra lateral, los encabezados internos y las tarjetas de resumen sobre una misma cuadrícula visual.
+- Reconstruye el mapa físico con pares especulares para ventiladores, memoria/SSD y CPU/GPU alrededor de un eje central exacto.
+- Mantiene espacios explícitos para sensores o ventiladores no expuestos, evitando saltos, columnas variables y composiciones ladeadas entre modelos de Mac.
+- Centra la batería cuando está sola y equilibra Batería/Ambiente con anchos idénticos cuando ambos componentes están disponibles.
+- Añade pruebas geométricas para impedir regresiones en los ejes simétricos y la separación de la fila inferior.
+
+## 3.3.3 — 21 de agosto de 2026
+
+- Corrige una carrera de inicialización que podía reemplazar el aprendizaje existente por un modelo vacío al abrir la app.
+- Valida perfiles antes de cargarlos, conserva una generación anterior, pone en cuarentena el archivo dañado y recupera automáticamente desde la copia local.
+- Añade pruebas de reinicio y corrupción para garantizar que perfiles, regresión, historial PID y eventos sobrevivan entre aperturas.
+- Registra observaciones, predicciones y decisiones aplicadas en una línea de tiempo local visible junto con temperatura y RPM real/objetivo.
+- Amplía el historial seleccionable a 1 h, 6 h, 24 h y 7 días, con resumen accesible y conservación de picos.
+- Reduce lecturas SMC secundarias y recorridos de procesos en segundo plano, manteniendo refrescos completos periódicos y respuesta inmediata ante presión térmica.
+- Explica cuando el modelo no expone un sensor SSD, reorganiza Ajustes por categorías y muestra el estado de respaldo del aprendizaje.
+- Corrige fecha y versión del empaquetado, documentación y cadenas nuevas de la interfaz inglesa.
+
+## 3.3.2 — 21 de agosto de 2026
+
+- Muestra en el panel el estado real del aprendizaje local, la app observada, la madurez acumulada y el avance hasta la siguiente observación persistida.
+- Divide las cargas continuas en ventanas térmicas reales de cinco minutos para que una app abierta durante horas siga produciendo aprendizaje verificable.
+- Consolida observaciones útiles antes del reposo, al salir o al pausar el aprendizaje, sin contar sesiones de menos de 15 segundos.
+- Registra correctamente si cada observación ocurrió principalmente con batería y elimina una predicción pendiente cuando se desactiva el motor.
+- Hace que “Resetear aprendizaje” reinicie también los pesos de la red neuronal local.
+
+## 3.3.1 — 11 de agosto de 2026
+
+- Incorpora el motor de Inteligencia Artificial On-Device (`NeuralThermalEngine`): Red Neuronal Artificial (Perceptrón Multicapa con activación GELU) entrenada en tiempo real localmente mediante backpropagation analítico y SGD con Momentum.
+- Integra el clasificador autónomo de cargas de trabajo (`AutonomousWorkloadClassifier`) con reconocimiento multidimensional automático para Gaming 3D (007 First Light / CrossOver / Metal), compilación intensiva, inferencia local de IA y reposo.
+- Añade filtro de histéresis temporal (`WorkloadHysteresisFilter`) para eliminar oscilaciones acústicas de ventiladores (*fan-hunting*) durante pausas y pantallas de carga.
+- Incorpora robustez de grado industrial con Gradient Clipping ([-1.5, 1.5]), regularización L2 (Weight Decay), auto-recuperación de pesos corruptos en cuarentena y salvaguarda física inmediata a ≥93°C.
+- Añade tarjeta interactiva holográfica de IA en `LearningInsightsView` y diagnósticos explicables en la barra de menús.
+
+## 3.3.0 — 11 de agosto de 2026
+
+- Establece macOS 27 Golden Gate como requisito mínimo real en Swift Package Manager, el bundle y el manifiesto opcional de actualizaciones.
+- Actualiza la identidad visible a versión 3.3.0, build 330, e incorpora en Ajustes la fecha de compilación localizada.
+- Audita los ocho idiomas seleccionables y documenta su cobertura y fallback sin presentar las traducciones parciales como completas.
+- Distingue explícitamente la compatibilidad implementada en código de la validación física pendiente para MacBook Neo y las demás familias Apple Silicon.
+- Elimina de los binarios públicos las rutas absolutas del equipo de compilación y detiene el empaquetado si vuelven a aparecer.
+- Reescribe README, compatibilidad, instalación, seguridad, privacidad y publicación para eliminar afirmaciones redundantes o no verificables.
+- Conserva las mejoras térmicas de 3.2.2: punto más caliente, historial con picos, sensores opcionales, transición segura de energía y detección de procesos hijo de CrossOver/Wine.
+
+## 3.2.2 — 11 de agosto de 2026
+
+- Mantiene visibles los procesos hijo de CrossOver, Wineloader, Wine, Whisky y Porting Kit aunque el proceso raíz tenga poca carga.
+- Inicializa correctamente el estado de batería al abrir la app y conserva un muestreo térmico de mayor resolución durante cambios de alimentación, control activo y presión térmica.
+- Guarda el aprendizaje PID pendiente antes del reposo y al cerrar, con persistencia inmediata para cambios explícitos del usuario.
+- Distingue en los diagnósticos el fallo inicial del traspaso de corriente de una recuperación automática posterior exitosa.
+- Protege todos los archivos y el ZIP de soporte con permisos privados, y migra mediante Service Management el registro del helper antiguo cuando todavía está presente.
+- Reduce sondeos y publicaciones innecesarias en segundo plano sin relajar el watchdog del control privilegiado.
+- Usa el sensor más caliente para el control, aprendizaje y pronóstico; acelera la refrigeración desde 88 °C y, desde 95 °C, elimina la espera de rampa y protege también un objetivo manual demasiado bajo.
+- Recupera 24 horas del historial persistente, conserva picos breves al reducir la gráfica y aprende un nivel preventivo a partir del percentil térmico histórico.
+- Oculta SSD, memoria unificada y batería cuando el modelo no expone un sensor real, sin alterar la distribución principal del diagrama térmico.
+- Corrige términos visibles en español, reduce invalidaciones repetidas de SwiftUI y migra también el registro antiguo `com.diegoverdezoto` del helper.
+
 ## 3.2.1 — 8 de agosto de 2026
 
 - Refuerza el helper privilegiado: el cliente XPC debe coincidir en firma, identificador, Team ID, ruta, CDHash y usuario de la sesión gráfica.

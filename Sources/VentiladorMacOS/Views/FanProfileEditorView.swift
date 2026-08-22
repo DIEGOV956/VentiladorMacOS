@@ -197,27 +197,24 @@ struct FanProfileEditorView: View {
             Text("Curva temperatura → ventilador".localized)
                 .font(.subheadline.weight(.semibold))
 
-            ForEach(rule.wrappedValue.curve.indices, id: \.self) { pointIndex in
-                let point = Binding<ThermalCurvePoint>(
-                    get: { rule.wrappedValue.curve[pointIndex] },
-                    set: { rule.wrappedValue.curve[pointIndex] = $0 }
-                )
+            ForEach(rule.curve) { $point in
                 HStack(spacing: 12) {
-                    Text("\(Int(point.wrappedValue.temperature)) °C")
+                    Text("\(Int(point.temperature)) °C")
                         .monospacedDigit()
                         .frame(width: 52, alignment: .trailing)
-                    Slider(value: point.temperature, in: 25...100, step: 1)
-                    Text(point.wrappedValue.fanFraction, format: .percent.precision(.fractionLength(0)))
+                    Slider(value: $point.temperature, in: 25...100, step: 1)
+                    Text(point.fanFraction, format: .percent.precision(.fractionLength(0)))
                         .monospacedDigit()
                         .frame(width: 45, alignment: .trailing)
-                    Slider(value: point.fanFraction, in: 0...1, step: 0.05)
+                    Slider(value: $point.fanFraction, in: 0...1, step: 0.05)
                     Button {
-                        let pointID = point.wrappedValue.id
+                        let pointID = point.id
                         rule.wrappedValue.curve.removeAll { $0.id == pointID }
                     } label: {
                         Image(systemName: "xmark.circle")
                     }
                     .buttonStyle(.plain)
+                    .disabled(rule.wrappedValue.curve.count <= 1)
                 }
             }
 
@@ -276,41 +273,23 @@ struct SignedUpdateSettings: View {
     @ObservedObject var service: SignedUpdateService
 
     var body: some View {
-        LabeledContent("Actualizaciones") {
-            Label(service.state.label, systemImage: stateIcon)
-                .foregroundStyle(stateColor)
-        }
-        HStack {
-            Button("Buscar actualización") { service.checkForUpdates() }
-                .disabled(service.state == .checking || service.state == .downloading)
-            if service.availableManifest != nil {
-                Button("Descargar y verificar") { service.downloadVerifiedUpdate() }
-                    .buttonStyle(.borderedProminent)
+        LabeledContent("Repositorio y Releases".localized) {
+            Link(destination: URL(string: "https://github.com/DIEGOV956/VentiladorMacOS")!) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.forward.app")
+                    Text("github.com/DIEGOV956/VentiladorMacOS")
+                }
             }
         }
-        Text("El manifiesto se valida con Ed25519; el DMG se acepta solo si coinciden SHA-256 y Developer ID.")
+        HStack {
+            Link(destination: URL(string: "https://github.com/DIEGOV956/VentiladorMacOS/releases")!) {
+                Label("Ver versiones en GitHub".localized, systemImage: "arrow.down.circle.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.blue)
+        }
+        Text("Descarga las nuevas versiones, consulta el código fuente y las notas de actualización oficiales en GitHub.".localized)
             .font(.caption)
             .foregroundStyle(.secondary)
-    }
-
-    private var stateIcon: String {
-        switch service.state {
-        case .current, .ready: "checkmark.seal.fill"
-        case .failed: "xmark.shield.fill"
-        case .available: "arrow.down.circle.fill"
-        case .checking, .downloading: "hourglass"
-        case .disabled: "lock.slash"
-        case .idle: "arrow.triangle.2.circlepath"
-        }
-    }
-
-    private var stateColor: Color {
-        switch service.state {
-        case .current, .ready: .green
-        case .failed: .red
-        case .available: .blue
-        case .disabled: .secondary
-        default: .primary
-        }
     }
 }

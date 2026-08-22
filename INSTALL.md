@@ -1,15 +1,18 @@
 # Instalación de la Community Build
 
-Ventilador macOS se distribuye gratuitamente con firma ad-hoc, sin certificado Developer ID ni notarización de Apple. El código es público y el DMG incluye un hash SHA-256, pero macOS mostrará una advertencia la primera vez.
+Ventilador macOS **3.3.4 (build 334)** requiere un Mac con Apple Silicon y **macOS 27 Golden Gate**. Se distribuye gratuitamente con firma ad-hoc, sin certificado Developer ID ni notarización de Apple. macOS mostrará una advertencia la primera vez.
+Este documento describe el procedimiento normal de instalación y arranque para usuarios de Community Builds.
 
-## Instalar
+## Instalación paso a paso
 
-1. Descarga `VentiladorMacOS-3.2.1-AppleSilicon.dmg` únicamente desde [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest).
-2. Verifica el hash publicado:
+1. Descarga `VentiladorMacOS-3.3.4-AppleSilicon.dmg` únicamente desde [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest).
+2. Abre Terminal y verifica la suma de comprobación del archivo descargado:
 
-   ```sh
-   shasum -a 256 ~/Downloads/VentiladorMacOS-3.2.1-AppleSilicon.dmg
+   ```bash
+   shasum -a 256 ~/Downloads/VentiladorMacOS-3.3.4-AppleSilicon.dmg
    ```
+
+   El resultado debe coincidir exactamente con `SHA256SUMS.txt` y con el valor publicado junto al release 3.3.4. El hash se publica fuera del DMG para que pueda verificarse antes de abrirlo.
 
 3. Abre el DMG y arrastra **Ventilador macOS** a **Aplicaciones**.
 4. Intenta abrir la app desde Aplicaciones.

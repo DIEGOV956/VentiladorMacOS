@@ -82,19 +82,8 @@ private actor SMCReadService {
 @MainActor
 final class FanMonitorService: ObservableObject {
 
-    private enum Polling {
-        static let defaultInterval: TimeInterval = 2.0
-        static let controlledBackgroundInterval: TimeInterval = 4.0
-        static let monitoringBackgroundInterval: TimeInterval = 6.0
-        static let lowPowerBackgroundInterval: TimeInterval = 10.0
-        static let thermalPressureInterval: TimeInterval = 2.0
-        static let sleepingInterval: TimeInterval = 15.0
-        static let allowedForegroundInterval = 1.0...10.0
-        static let historyRetention: TimeInterval = 120.0
-        static let reconnectionInterval: TimeInterval = 30.0
-    }
+    private typealias Polling = PollingPolicy
 
-    private static let defaultChartSensorIDs: Set<String> = ["Tp0T", "Tg0f", "TH0A", "TB0T"]
 
     private let smc = SMCReadService()
     private let privilegedWriter = PrivilegedSMCWriter()
@@ -118,9 +107,14 @@ final class FanMonitorService: ObservableObject {
     @Published private(set) var hasAcceptedCurrentAgreement: Bool
     @Published var isDashboardVisible = false {
         didSet {
-            processMonitor.isPresentationActive = isDashboardVisible
+            // A visual preview must remain fully synthetic. Activating the
+            // process monitor here would eventually publish the user's real
+            // running applications into screenshots made with `--ui-preview`.
+            if !previewMode {
+                processMonitor.isPresentationActive = isDashboardVisible
+            }
             if isDashboardVisible && !oldValue {
-                publishHistoryForDashboard()
+                publishHistoryForDashboard(force: true)
             }
             updateTimerInterval()
         }
@@ -132,15 +126,16 @@ final class FanMonitorService: ObservableObject {
     }
     private var helperInstalledObserver: AnyCancellable?
     private var helperRemovedObserver: AnyCancellable?
+    private var willTerminateObserver: AnyCancellable?
 
     // Sub-services for advanced awareness
     let processMonitor: ProcessMonitorService
     let powerState = PowerStateService()
-    let learningEngine = AdaptiveLearningEngine()
+    let learningEngine: AdaptiveLearningEngine
     let forecast = ThermalForecastService()
     let ambientCalibrator = AmbientBaselineCalibrator()
     let profileStore = CoolingProfileStore()
-    let alertService = ThermalAlertService()
+    let alertService: ThermalAlertService
     let updateService = SignedUpdateService()
     let compatibility = SystemCompatibilityReport.current()
     private let persistentHistory = PersistentThermalHistory.shared
@@ -156,13 +151,26 @@ final class FanMonitorService: ObservableObject {
     }
 
     @Published private(set) var compositeTempHistory: [TemperatureDataPoint] = []
-    private var temperatureHistoryBuffer: [TemperatureDataPoint] = []
+    @Published private(set) var maximumTempHistory: [TemperatureDataPoint] = []
+    @Published private(set) var actualRPMHistory: [FanRPMDataPoint] = []
+    @Published private(set) var targetRPMHistory: [FanRPMDataPoint] = []
+    @Published private(set) var peakHistoricalTemperature: Double = 0.0
     private var compositeTempHistoryBuffer: [TemperatureDataPoint] = []
+    private var maximumTempHistoryBuffer: [TemperatureDataPoint] = []
+    private var persistedCompositeHistory: [TemperatureDataPoint] = []
+    private var persistedMaximumHistory: [TemperatureDataPoint] = []
+    private var persistedActualRPMHistory: [FanRPMDataPoint] = []
+    private var persistedTargetRPMHistory: [FanRPMDataPoint] = []
+    private var lastHistoryPublication = Date.distantPast
+    private var persistentHistoryLoadTask: Task<Void, Never>?
+    private var forecastUpdateCounter = 0
 
-    @Published private(set) var cpuTemperature: Double = 0.0
-    @Published private(set) var maxTemperature: Double = 0.0
-    @Published private(set) var compositeTemperature: Double = 0.0
-    @Published private(set) var categoryTemperatureAverages: [SensorCategory: Double] = [:]
+    private(set) var cpuTemperature: Double = 0.0
+    private(set) var maxTemperature: Double = 0.0
+    private(set) var compositeTemperature: Double = 0.0
+    private(set) var categoryTemperatureAverages: [SensorCategory: Double] = [:]
+    private(set) var categoryTemperatureRepresentatives: [SensorCategory: Double] = [:]
+    @Published private(set) var historicalThermalContext: HistoricalThermalContext = .empty
     private var wakeObserver: AnyCancellable?
     private var willSleepObserver: AnyCancellable?
     private var screenSleepObserver: AnyCancellable?
@@ -177,6 +185,7 @@ final class FanMonitorService: ObservableObject {
     private var isSystemSleeping = false
     private var lastConnectionAttempt = Date.distantPast
     private var lastPersistentHistorySample = Date.distantPast
+    private var lastFullSensorRead = Date.distantPast
     private var consecutiveSMCReadFailures = 0
     private var consecutiveControlFailures = 0
     private var nextControlRetry = Date.distantPast
@@ -217,11 +226,14 @@ final class FanMonitorService: ObservableObject {
     init(previewMode: Bool = false) {
         self.previewMode = previewMode
         self.processMonitor = ProcessMonitorService(automaticallyStarts: !previewMode)
+        self.alertService = ThermalAlertService(previewMode: previewMode)
+        self.learningEngine = AdaptiveLearningEngine(persistenceEnabled: !previewMode)
         self.hasAcceptedCurrentAgreement = previewMode || UserAgreementStore.hasAcceptedCurrent
         self.selectedMenuBarSensorId = UserDefaults.standard.string(forKey: "selectedMenuBarSensorId") ?? ""
         self.equipmentTypeOverride = UserDefaults.standard.string(forKey: "equipmentTypeOverride") ?? "auto"
         let savedPreference = UserDefaults.standard.object(forKey: "coolingPreference") as? Double ?? 0.5
         self.coolingPreference = min(max(savedPreference, 0), 1)
+        self.processMonitor.isBatteryPowered = powerState.isOnBattery
         AppDataLocations.removeLegacyHelperArtifacts()
 
         // Opt-in launch mode for visual regression testing. It never opens or
@@ -266,6 +278,14 @@ final class FanMonitorService: ObservableObject {
                 self?.helperAvailable = false
                 self?.isWriteRestricted = true
                 AppLogger.helper.info("Privileged helper removed")
+            }
+
+        willTerminateObserver = NotificationCenter.default
+            .publisher(for: NSApplication.willTerminateNotification)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.learningEngine.finishActiveObservations()
+                self?.learningEngine.flushPendingSave()
             }
 
         wakeObserver = NSWorkspace.shared.notificationCenter
@@ -323,12 +343,16 @@ final class FanMonitorService: ObservableObject {
             await setupConnection()
             self.start()
         }
+        persistentHistoryLoadTask = Task { @MainActor [weak self] in
+            await self?.loadPersistentHistory()
+        }
     }
 
     /// Makes the power-source transition a hardware hand-off instead of only
     /// slowing the UI timer. The helper returns every fan to Automatic and
     /// independently rejects manual SMC writes for the same safety window.
     private func handlePowerSourceTransition(isOnBattery: Bool) {
+        processMonitor.isBatteryPowered = isOnBattery
         let transitionDate = Date()
         lastPowerStateTransitionDate = transitionDate
         isPowerTransitionSafetyActive = true
@@ -410,6 +434,7 @@ final class FanMonitorService: ObservableObject {
         timer?.invalidate()
         pollTask?.cancel()
         powerTransitionTask?.cancel()
+        persistentHistoryLoadTask?.cancel()
     }
 
     private var activeTimerInterval = Polling.defaultInterval
@@ -460,40 +485,20 @@ final class FanMonitorService: ObservableObject {
     }
 
     private func currentDynamicInterval() -> TimeInterval {
-        if isScreenAsleep {
-            return Polling.sleepingInterval
-        }
-
-        if isUnderSystemThermalPressure {
-            return Polling.thermalPressureInterval
-        }
-
-        if isDashboardVisible || isMenuBarVisible {
-            // User is actively looking at the app, use the configured polling interval
-            let configured = UserDefaults.standard.double(forKey: "pollingInterval")
-            guard configured.isFinite, configured > 0 else {
-                return Polling.defaultInterval
-            }
-            return min(
-                max(configured, Polling.allowedForegroundInterval.lowerBound),
-                Polling.allowedForegroundInterval.upperBound
-            )
-        }
-
-        // Background mode (no windows open)
-        let anyControlled = fans.contains { $0.mode == .smart || $0.mode == .manual }
-        if anyControlled {
-            // We need to adjust fans, but we can do it slightly slower to save energy
-            return Polling.controlledBackgroundInterval
-        } else if powerState.isLowPowerModeEnabled {
-            return Polling.lowPowerBackgroundInterval
-        } else if processMonitor.heavyProcessDetected {
-            // Heavy process or game detected: relax background polling to avoid competing with GPU/CPU rendering
-            return 8.0
-        } else {
-            // Pure monitoring mode, all fans are in Auto. Save maximum energy.
-            return Polling.monitoringBackgroundInterval
-        }
+        let configured = UserDefaults.standard.double(forKey: "pollingInterval")
+        let hasControlled = fans.contains { $0.mode == .smart || $0.mode == .manual }
+        return PollingPolicy.dynamicInterval(
+            isScreenAsleep: isScreenAsleep,
+            isUnderSystemThermalPressure: isUnderSystemThermalPressure,
+            isDashboardVisible: isDashboardVisible,
+            isMenuBarVisible: isMenuBarVisible,
+            hasControlledFans: hasControlled,
+            isLowPowerModeEnabled: powerState.isLowPowerModeEnabled,
+            isBatteryPowered: powerState.isOnBattery,
+            isCharging: !powerState.isOnBattery,
+            heavyProcessDetected: processMonitor.heavyProcessDetected,
+            configuredForegroundInterval: configured
+        )
     }
 
     func stop() {
@@ -629,27 +634,30 @@ final class FanMonitorService: ObservableObject {
             }
         }
 
-        // Record history
+        // Record the thermal envelope. These two synthetic series work on
+        // every Apple-silicon model and never depend on model-specific SMC keys.
         let now = Date()
-        for sensor in sensors {
-            // Only store history for active chart keys or the selected menu bar sensor to save energy/memory
-            if Self.defaultChartSensorIDs.contains(sensor.id) || sensor.id == selectedMenuBarSensorId {
-                temperatureHistoryBuffer.append(TemperatureDataPoint(
-                    timestamp: now,
-                    sensorId: sensor.id,
-                    temperature: sensor.temperature
-                ))
-            }
-        }
-
-        // Record composite temperature history for forecasting
         let compTemp = compositeTemperature
         let currentCompTemp = compTemp > 0 ? compTemp : 40.0
         compositeTempHistoryBuffer.append(TemperatureDataPoint(
             timestamp: now,
-            sensorId: "composite",
+            sensorId: ThermalHistorySeriesID.composite,
             temperature: currentCompTemp
         ))
+        let currentMaximum = ThermalSignalPolicy.controlTemperature(
+            composite: currentCompTemp,
+            maximum: maxTemperature
+        )
+        maximumTempHistoryBuffer.append(TemperatureDataPoint(
+            timestamp: now,
+            sensorId: ThermalHistorySeriesID.maximum,
+            temperature: currentMaximum
+        ))
+        forecastUpdateCounter += 1
+        if forecastUpdateCounter >= 8 {
+            forecast.update(history: maximumTempHistoryBuffer.map { ($0.timestamp, $0.temperature) })
+            forecastUpdateCounter = 0
+        }
 
         // Update ambient calibrator
         let isHeavy = processMonitor.heavyProcessDetected
@@ -666,17 +674,52 @@ final class FanMonitorService: ObservableObject {
             decision: activeDecision?.summary
         )
 
-        if now.timeIntervalSince(lastPersistentHistorySample) >= 10 {
+        let historyInterval = PersistentHistorySamplingPolicy.interval(
+            hasControlledFans: fans.contains { $0.mode == .smart || $0.mode == .manual },
+            isUnderSystemThermalPressure: isUnderSystemThermalPressure,
+            secondsSincePowerTransition: now.timeIntervalSince(lastPowerStateTransitionDate),
+            compositeTemperature: currentCompTemp,
+            maximumTemperature: maxTemperature
+        )
+        if !isScreenAsleep,
+           !isSystemSleeping,
+           now.timeIntervalSince(lastPersistentHistorySample) >= historyInterval {
             lastPersistentHistorySample = now
             let snapshot = PersistentThermalSnapshot(
                 timestamp: now,
                 composite: currentCompTemp,
-                maximum: maxTemperature,
-                categoryTemperatures: categoryTemperatureAverages,
+                maximum: currentMaximum,
+                categoryTemperatures: categoryTemperatureRepresentatives,
                 fans: fans
             )
             do {
                 try await persistentHistory.append(snapshot)
+                persistedCompositeHistory.append(TemperatureDataPoint(
+                    timestamp: now,
+                    sensorId: ThermalHistorySeriesID.composite,
+                    temperature: currentCompTemp
+                ))
+                persistedMaximumHistory.append(TemperatureDataPoint(
+                    timestamp: now,
+                    sensorId: ThermalHistorySeriesID.maximum,
+                    temperature: currentMaximum
+                ))
+                let actualValues = fans.map(\.actualRPM).filter { $0.isFinite && $0 >= 0 }
+                if !actualValues.isEmpty {
+                    persistedActualRPMHistory.append(FanRPMDataPoint(
+                        timestamp: now,
+                        seriesID: "rpm.actual",
+                        rpm: actualValues.reduce(0, +) / Double(actualValues.count)
+                    ))
+                }
+                let targetValues = fans.compactMap(\.targetRPM).filter { $0.isFinite && $0 >= 0 }
+                if !targetValues.isEmpty {
+                    persistedTargetRPMHistory.append(FanRPMDataPoint(
+                        timestamp: now,
+                        seriesID: "rpm.target",
+                        rpm: targetValues.reduce(0, +) / Double(targetValues.count)
+                    ))
+                }
             } catch {
                 AppLogger.monitor.error("Could not persist thermal history: \(error.localizedDescription, privacy: .public)")
             }
@@ -684,15 +727,15 @@ final class FanMonitorService: ObservableObject {
 
         // Trim history
         let cutoff = now.addingTimeInterval(-Polling.historyRetention)
-        if let idx = temperatureHistoryBuffer.firstIndex(where: { $0.timestamp >= cutoff }) {
-            if idx > 0 { temperatureHistoryBuffer.removeSubrange(0..<idx) }
-        } else if !temperatureHistoryBuffer.isEmpty {
-            temperatureHistoryBuffer.removeAll()
-        }
         if let idx = compositeTempHistoryBuffer.firstIndex(where: { $0.timestamp >= cutoff }) {
             if idx > 0 { compositeTempHistoryBuffer.removeSubrange(0..<idx) }
         } else if !compositeTempHistoryBuffer.isEmpty {
             compositeTempHistoryBuffer.removeAll()
+        }
+        if let idx = maximumTempHistoryBuffer.firstIndex(where: { $0.timestamp >= cutoff }) {
+            if idx > 0 { maximumTempHistoryBuffer.removeSubrange(0..<idx) }
+        } else if !maximumTempHistoryBuffer.isEmpty {
+            maximumTempHistoryBuffer.removeAll()
         }
 
         if isDashboardVisible {
@@ -700,35 +743,103 @@ final class FanMonitorService: ObservableObject {
         }
     }
 
-    private func publishHistoryForDashboard() {
-        temperatureHistory = temperatureHistoryBuffer
-        compositeTempHistory = compositeTempHistoryBuffer
-        forecast.update(history: compositeTempHistoryBuffer.map { ($0.timestamp, $0.temperature) })
+    private func publishHistoryForDashboard(force: Bool = false) {
+        let now = Date()
+        guard force || now.timeIntervalSince(lastHistoryPublication) >= 8 else { return }
+        lastHistoryPublication = now
+        let cutoff = now.addingTimeInterval(-7 * 24 * 60 * 60)
+
+        let liveStart = [
+            compositeTempHistoryBuffer.first?.timestamp,
+            maximumTempHistoryBuffer.first?.timestamp
+        ].compactMap { $0 }.min() ?? .distantFuture
+        let persistedComposite = persistedCompositeHistory.filter {
+            $0.timestamp >= cutoff && $0.timestamp < liveStart
+        }
+        let persistedMaximum = persistedMaximumHistory.filter {
+            $0.timestamp >= cutoff && $0.timestamp < liveStart
+        }
+        let composite = ThermalHistoryDownsampler.preservingExtrema(
+            persistedComposite + compositeTempHistoryBuffer.filter { $0.timestamp >= cutoff }
+        )
+        let maximum = ThermalHistoryDownsampler.preservingExtrema(
+            persistedMaximum + maximumTempHistoryBuffer.filter { $0.timestamp >= cutoff }
+        )
+        compositeTempHistory = composite
+        maximumTempHistory = maximum
+        peakHistoricalTemperature = maximum.map(\.temperature).max() ?? maxTemperature
+        temperatureHistory = ThermalHistoryDownsampler.preservingExtrema(composite + maximum)
+        actualRPMHistory = FanRPMHistoryDownsampler.preservingExtrema(
+            persistedActualRPMHistory.filter { $0.timestamp >= cutoff },
+            maximumPointsPerSeries: 720
+        )
+        targetRPMHistory = FanRPMHistoryDownsampler.preservingExtrema(
+            persistedTargetRPMHistory.filter { $0.timestamp >= cutoff },
+            maximumPointsPerSeries: 720
+        )
+    }
+
+    private func loadPersistentHistory() async {
+        do {
+            let records = try await persistentHistory.recentRecords(
+                since: Date().addingTimeInterval(-7 * 24 * 60 * 60)
+            )
+            guard !Task.isCancelled else { return }
+            let loadedComposite = records.map {
+                TemperatureDataPoint(
+                    timestamp: $0.timestamp,
+                    sensorId: ThermalHistorySeriesID.composite,
+                    temperature: $0.composite
+                )
+            }
+            let loadedMaximum = records.map {
+                TemperatureDataPoint(
+                    timestamp: $0.timestamp,
+                    sensorId: ThermalHistorySeriesID.maximum,
+                    temperature: $0.maximum
+                )
+            }
+            let loadedActualRPM = records.compactMap { record -> FanRPMDataPoint? in
+                guard let rpm = record.averageActualRPM else { return nil }
+                return FanRPMDataPoint(timestamp: record.timestamp, seriesID: "rpm.actual", rpm: rpm)
+            }
+            let loadedTargetRPM = records.compactMap { record -> FanRPMDataPoint? in
+                guard let rpm = record.averageTargetRPM else { return nil }
+                return FanRPMDataPoint(timestamp: record.timestamp, seriesID: "rpm.target", rpm: rpm)
+            }
+            historicalThermalContext = ThermalHistoryIntelligencePolicy.analyze(
+                maximumTemperatures: loadedMaximum.map(\.temperature)
+            )
+            persistedCompositeHistory = ThermalHistoryDownsampler.preservingExtrema(
+                loadedComposite + persistedCompositeHistory,
+                maximumPointsPerSeries: 720
+            )
+            persistedMaximumHistory = ThermalHistoryDownsampler.preservingExtrema(
+                loadedMaximum + persistedMaximumHistory,
+                maximumPointsPerSeries: 720
+            )
+            persistedActualRPMHistory = FanRPMHistoryDownsampler.preservingExtrema(
+                loadedActualRPM + persistedActualRPMHistory,
+                maximumPointsPerSeries: 720
+            )
+            persistedTargetRPMHistory = FanRPMHistoryDownsampler.preservingExtrema(
+                loadedTargetRPM + persistedTargetRPMHistory,
+                maximumPointsPerSeries: 720
+            )
+            if isDashboardVisible {
+                publishHistoryForDashboard(force: true)
+            }
+            AppLogger.monitor.info(
+                "Loaded \(records.count) persisted thermal samples; p95=\(self.historicalThermalContext.percentile95) °C"
+            )
+        } catch {
+            AppLogger.monitor.error("Could not load thermal history: \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     private func updateRealData() async {
         let fanIndices = fans.map(\.id)
-
-        // Essential sensors needed when dashboard is closed
-        // CPU average, GPU, SSD, battery, and selected menu bar sensor.
-        let targetSensorIds: [String]
-        if isDashboardVisible {
-            targetSensorIds = sensors.map(\.id)
-        } else {
-            // Filter to only CPU, GPU, SSD, Battery, plus selectedMenuBarSensorId
-            let essentialCategories: Set<SensorCategory> = [.cpu, .gpu, .ssd, .battery]
-            var ids = sensors.filter { essentialCategories.contains($0.category) }.map(\.id)
-            if !selectedMenuBarSensorId.isEmpty && !ids.contains(selectedMenuBarSensorId) {
-                ids.append(selectedMenuBarSensorId)
-            }
-            // Also include default chart sensors if not already included
-            for key in Self.defaultChartSensorIDs {
-                if !ids.contains(key) && sensors.contains(where: { $0.id == key }) {
-                    ids.append(key)
-                }
-            }
-            targetSensorIds = ids
-        }
+        let targetSensorIds = sensorIDsForCurrentPoll(now: Date())
 
         let state = await smc.readSystemState(fanIndices: fanIndices, sensorIds: targetSensorIds)
         let fanRPMs = state.fanRPMs
@@ -791,6 +902,44 @@ final class FanMonitorService: ObservableObject {
             sensors = updatedSensors
             recalculateDerivedThermalMetrics()
         }
+    }
+
+    private func sensorIDsForCurrentPoll(now: Date) -> [String] {
+        let hasControlledFans = fans.contains { $0.mode == .smart || $0.mode == .manual || $0.mode == .gamer }
+        let readAll = SensorPollingPolicy.shouldReadAllSensors(
+            isDashboardVisible: isDashboardVisible,
+            isMenuBarVisible: isMenuBarVisible,
+            isUnderSystemThermalPressure: isUnderSystemThermalPressure,
+            hasControlledFans: hasControlledFans,
+            secondsSinceFullRefresh: now.timeIntervalSince(lastFullSensorRead)
+        )
+        if readAll {
+            lastFullSensorRead = now
+            return sensors.map(\.id)
+        }
+
+        let budget = SensorPollingPolicy.backgroundBudget(hasControlledFans: hasControlledFans)
+        let hottestSensorID = sensors.max(by: { $0.temperature < $1.temperature })?.id
+        let selectedSensorID = selectedMenuBarSensorId
+        return sensors.sorted { lhs, rhs in
+            func priority(_ sensor: TemperatureSensor) -> Double {
+                var value = sensor.temperature
+                if sensor.id == hottestSensorID { value += 1_000 }
+                if sensor.id == selectedSensorID { value += 900 }
+                switch sensor.category {
+                case .cpu: value += 700
+                case .gpu: value += 600
+                case .battery: value += 400
+                case .memory: value += 300
+                case .ssd: value += 250
+                case .ambient, .other: break
+                }
+                return value
+            }
+            return priority(lhs) > priority(rhs)
+        }
+        .prefix(budget)
+        .map(\.id)
     }
 
     private func renewAndReconcileControlLease() async {
@@ -900,19 +1049,32 @@ final class FanMonitorService: ObservableObject {
     private func applySmartControlIfNeeded() async {
         guard canControlFans && isControlAttemptAllowed else { return }
 
-        if !fans.contains(where: { $0.mode == .smart }), activeDecision != nil {
+        let hasSmartOrGamerFans = fans.contains(where: { $0.mode == .smart || $0.mode == .gamer })
+        if !hasSmartOrGamerFans, activeDecision != nil {
             activeDecision = nil
         }
 
-        let compTemp   = compositeTemperature
-        let currentTemp = compTemp > 0 ? compTemp : 40.0
+        let currentTemp = ThermalSignalPolicy.controlTemperature(
+            composite: compositeTemperature,
+            maximum: maxTemperature
+        )
         let isHeavy    = processMonitor.heavyProcessDetected
         let onBattery  = powerState.shouldOptimizeForBattery
         let profileFraction = profileStore.targetFraction(
             sensors: sensors,
-            compositeTemperature: currentTemp
+            compositeTemperature: compositeTemperature > 0 ? compositeTemperature : currentTemp
         )
-        let primarySmartFanID = fans.first(where: { $0.mode == .smart })?.id
+        let primarySmartFanID = fans.first(where: { $0.mode == .smart || $0.mode == .gamer })?.id
+        let isGamerProfile = profileStore.selectedProfile?.name == "Gamer"
+        let isGamerModeActive = fans.contains(where: { $0.mode == .gamer }) ||
+            (fans.contains(where: { $0.mode == .smart }) && (isGamerProfile || processMonitor.isGamingProcessActive || processMonitor.isShaderCompilerActive || learningEngine.neuralBrain.currentWorkload?.category == .gaming3D))
+
+        if processMonitor.isShaderCompilerActive {
+            learningEngine.forceShaderPreRamp(
+                minRPM: fans.first?.minimumRPM ?? 0,
+                maxRPM: fans.first?.maximumRPM ?? 6000
+            )
+        }
 
         // ════════════════════════════════════════════════════════════════
         // v2.0 — INTEGRACIÓN CON MOTOR DE APRENDIZAJE ADAPTATIVO
@@ -924,8 +1086,8 @@ final class FanMonitorService: ObservableObject {
             currentRPM:      fans.first?.actualRPM ?? 0,
             minRPM:          fans.first?.minimumRPM ?? 0,
             maxRPM:          fans.first?.maximumRPM ?? 6000,
-            isOnBattery:     onBattery,
-            isControllerActive: fans.contains { $0.mode == .smart }
+            isOnBattery:     powerState.isOnBattery,
+            isControllerActive: hasSmartOrGamerFans
         )
 
         // ════════════════════════════════════════════════════════════════
@@ -965,7 +1127,7 @@ final class FanMonitorService: ObservableObject {
         }
 
         for i in 0..<fans.count {
-            guard fans[i].mode == .smart else { continue }
+            guard fans[i].mode == .smart || fans[i].mode == .gamer else { continue }
             let fanID = fans[i].id
 
             let controller = aiControllers[fanID] ?? {
@@ -984,14 +1146,14 @@ final class FanMonitorService: ObservableObject {
 
             // ── Aplicar pre-ramp predictivo con escala de presupuesto ───
             if let prediction = learningEngine.activePrediction,
-               prediction.shouldActNow {
+               (prediction.shouldActNow || isGamerModeActive) {
                 controller.predictedPreRampRPM = PredictiveCoolingPolicy.budgetedRPM(
                     prediction.recommendedPreRampRPM,
                     minimumRPM: fans[i].minimumRPM,
                     maximumRPM: effectiveMax,
                     budgetFraction: budget.preRampFraction
                 )
-                controller.predictionConfidence = prediction.confidence
+                controller.predictionConfidence = max(prediction.confidence, isGamerModeActive ? 0.75 : 0.0)
             } else {
                 controller.predictedPreRampRPM  = 0.0
                 controller.predictionConfidence = 0.0
@@ -1003,14 +1165,15 @@ final class FanMonitorService: ObservableObject {
                 minRPM:                 fans[i].minimumRPM,
                 maxRPM:                 effectiveMax,
                 isHeavyWorkloadActive:  isHeavy,
+                isGamerModeActive:      isGamerModeActive,
                 isOnBattery:            onBattery,
                 ambientOffset:          ambientCalibrator.ambientOffset,
                 comfortTempOffset:      budget.comfortTempOffset,
                 coolingPreference:      coolingPreference
             )
 
-            let targetRPM: Double
-            if let profileFraction {
+            let targetRPMWithoutHistory: Double
+            if let profileFraction, fans[i].mode != .gamer {
                 let curveTarget = fans[i].minimumRPM +
                     (effectiveMax - fans[i].minimumRPM) * profileFraction
                 let blended = curveTarget * 0.65 + adaptiveTarget * 0.35
@@ -1020,21 +1183,30 @@ final class FanMonitorService: ObservableObject {
                     maxRPM: effectiveMax
                 )
                 let predictiveFloor: Double
-                if let prediction = learningEngine.activePrediction, prediction.shouldActNow {
+                if let prediction = learningEngine.activePrediction, (prediction.shouldActNow || isGamerModeActive) {
                     let predictionRPM = PredictiveCoolingPolicy.clampedRPM(
                         prediction.recommendedPreRampRPM,
                         minimumRPM: fans[i].minimumRPM,
                         maximumRPM: effectiveMax
                     )
                     predictiveFloor = fans[i].minimumRPM +
-                        max(0, predictionRPM - fans[i].minimumRPM) * prediction.confidence
+                        max(0, predictionRPM - fans[i].minimumRPM) * max(prediction.confidence, isGamerModeActive ? 0.75 : 0.0)
                 } else {
                     predictiveFloor = fans[i].minimumRPM
                 }
-                targetRPM = min(max(blended, safetyFloor, predictiveFloor), effectiveMax)
+                targetRPMWithoutHistory = min(max(blended, safetyFloor, predictiveFloor), effectiveMax)
             } else {
-                targetRPM = adaptiveTarget
+                targetRPMWithoutHistory = adaptiveTarget
             }
+            let historicalFloor = (isHeavy || isGamerModeActive)
+                ? fans[i].minimumRPM +
+                    (effectiveMax - fans[i].minimumRPM) *
+                    (0.15 * max(historicalThermalContext.riskScore, isGamerModeActive ? 0.5 : 0))
+                : fans[i].minimumRPM
+            let gamerFloor = isGamerModeActive
+                ? min(effectiveMax, max(fans[i].minimumRPM + (effectiveMax - fans[i].minimumRPM) * 0.35, 3000.0))
+                : fans[i].minimumRPM
+            let targetRPM = min(max(targetRPMWithoutHistory, historicalFloor, gamerFloor), effectiveMax)
 
             if fans[i].targetRPM.map({ abs($0 - targetRPM) >= 10 }) ?? true {
                 fans[i].targetRPM = targetRPM
@@ -1046,24 +1218,46 @@ final class FanMonitorService: ObservableObject {
                     ? "silencio".localized
                     : (coolingPreference > 0.65 ? "más frío".localized : "equilibrio".localized)
                 var factors = [
-                    "Compuesta %@ °C".localized(String(format: "%.1f", currentTemp)),
-                    "Perfil %@".localized(profileStore.selectedProfile?.name.localized ?? "Adaptativo".localized),
+                    "Punto más caliente %@ °C".localized(String(format: "%.1f", currentTemp)),
+                    "Perfil %@".localized(fans.contains(where: { $0.mode == .gamer }) ? "Gamer".localized : (profileStore.selectedProfile?.name.localized ?? "Adaptativo".localized)),
                     "Preferencia: %@".localized(preferenceName)
                 ]
-                if isHeavy { factors.append("Carga demandante detectada".localized) }
-                if let prediction = learningEngine.activePrediction, prediction.shouldActNow {
-                    factors.append("Predicción %d %%".localized(Int(prediction.confidence * 100)))
+                if let workload = learningEngine.neuralBrain.currentWorkload, workload.category != .idle {
+                    factors.append("🧠 IA: %@".localized(workload.category.rawValue))
+                }
+                if fans.contains(where: { $0.mode == .gamer }) {
+                    factors.append("🎮 Modo Gamer Activo".localized)
+                } else if processMonitor.isGamingProcessActive {
+                    factors.append("🎮 Auto-Gamer (Juego: %@)".localized(processMonitor.detectedGameName ?? "Detectado".localized))
+                }
+                if processMonitor.isShaderCompilerActive {
+                    factors.append("⚡ Shaders Metal activos".localized)
+                } else if isHeavy {
+                    factors.append("Carga demandante detectada".localized)
+                }
+                if (isHeavy || isGamerModeActive) && historicalThermalContext.riskScore >= 0.25 {
+                    factors.append("Ajuste preventivo según el historial térmico".localized)
+                }
+                if let prediction = learningEngine.activePrediction, (prediction.shouldActNow || isGamerModeActive) {
+                    factors.append("Predicción Neuronal %d %%".localized(Int(max(prediction.confidence, isGamerModeActive ? 0.75 : 0) * 100)))
                 }
                 let updatedDecision = ThermalDecision(
                     timestamp: Date(),
                     summary: "Objetivo %d RPM para mantener margen térmico".localized(effectiveTargetRPM.safeInt),
                     factors: factors,
                     targetRPM: effectiveTargetRPM,
-                    confidence: learningEngine.activePrediction?.confidence ?? 0.5,
-                    profileName: profileStore.selectedProfile?.name ?? "Adaptativo"
+                    confidence: max(learningEngine.activePrediction?.confidence ?? 0.5, isGamerModeActive ? 0.75 : 0.5),
+                    profileName: fans.contains(where: { $0.mode == .gamer }) ? "Gamer" : (profileStore.selectedProfile?.name ?? "Adaptativo")
                 )
                 if shouldPublishDecision(updatedDecision) {
                     activeDecision = updatedDecision
+                    learningEngine.recordAppliedControl(
+                        appName: learningEngine.activePrediction?.appName,
+                        profileName: updatedDecision.profileName,
+                        targetRPM: effectiveTargetRPM,
+                        temperature: currentTemp,
+                        confidence: updatedDecision.confidence
+                    )
                 }
             }
         }
@@ -1088,7 +1282,16 @@ final class FanMonitorService: ObservableObject {
             let mode = fans[i].mode
 
             // 1. Immediate manual mode response (bypasses acoustic ramping)
-            if mode == .manual, let target = fans[i].targetRPM {
+            if mode == .manual, let requestedTarget = fans[i].targetRPM {
+                let target = FanTargetSafetyPolicy.protectedManualTarget(
+                    requestedRPM: requestedTarget,
+                    controlTemperature: ThermalSignalPolicy.controlTemperature(
+                        composite: compositeTemperature,
+                        maximum: maxTemperature
+                    ),
+                    minimumRPM: fans[i].minimumRPM,
+                    maximumRPM: fans[i].maximumRPM
+                )
                 if lastWrittenSMCTargets[fanID] != target {
                     let success = await writeSMCSpeed(fanIndex: fanID, rpm: target)
                     if !success {
@@ -1131,16 +1334,20 @@ final class FanMonitorService: ObservableObject {
                     AppLogger.monitor.debug("Fan \(fanID) target verified: \(target.safeInt) RPM")
                 }
             } else {
-                // Ramp step: scale up/down speed dynamically by the polling interval to preserve 300/400 RPM/s
-                let stepUp = maxRPMStepUp * activeTimerInterval
-                let stepDown = maxRPMStepDown * activeTimerInterval
-
-                var nextRamp = currentRamp
-                if currentRamp < target {
-                    nextRamp = min(currentRamp + stepUp, target)
-                } else {
-                    nextRamp = max(currentRamp - stepDown, target)
-                }
+                // Acoustic ramping is appropriate at normal temperatures. At
+                // 95 °C or more cooling takes priority and the target is written
+                // immediately; 88–95 °C uses an accelerated ramp.
+                let nextRamp = FanRampPolicy.nextRPM(
+                    current: currentRamp,
+                    target: target,
+                    controlTemperature: ThermalSignalPolicy.controlTemperature(
+                        composite: compositeTemperature,
+                        maximum: maxTemperature
+                    ),
+                    normalStepUp: maxRPMStepUp,
+                    normalStepDown: maxRPMStepDown,
+                    interval: activeTimerInterval
+                )
 
                 // Write intermediate step to SMC
                 let success = await writeSMCSpeed(fanIndex: fanID, rpm: nextRamp)
@@ -1210,6 +1417,12 @@ final class FanMonitorService: ObservableObject {
         }
     }
 
+    func activateGamerMode() {
+        for fan in fans {
+            setFanMode(fan.id, mode: .gamer)
+        }
+    }
+
     func activateProfile(_ profile: FanControlProfile) {
         profileStore.selectedProfileID = profile.id
         if let fixedRPM = profile.fixedSpeedRPM {
@@ -1221,7 +1434,14 @@ final class FanMonitorService: ObservableObject {
         }
     }
 
-    func setFanMode(_ fanID: Int, mode: FanMode) {
+    func setFanMode(_ fanID: Int, mode: FanMode, syncSmartToAll: Bool = true) {
+        if mode == .smart && syncSmartToAll && fans.count > 1 {
+            profileStore.selectAdaptiveProfileIfNeeded()
+            for otherFan in fans {
+                setFanMode(otherFan.id, mode: .smart, syncSmartToAll: false)
+            }
+            return
+        }
         guard let fanIndex = fans.firstIndex(where: { $0.id == fanID }) else { return }
         if mode == .smart {
             profileStore.selectAdaptiveProfileIfNeeded()
@@ -1358,21 +1578,52 @@ final class FanMonitorService: ObservableObject {
         let ssdAvg = ssdTemps.isEmpty ? 0.0 : ssdTemps.reduce(0, +) / Double(ssdTemps.count)
         let batAvg = batTemps.isEmpty ? 0.0 : batTemps.reduce(0, +) / Double(batTemps.count)
 
-        // Store CPU average
+        // Store the hottest valid CPU reading. Averages remain available for
+        // the composite metric but are unsafe as the primary CPU indicator.
         let allCPUTemps = sensors.filter { $0.category == .cpu }.map(\.temperature)
-        self.cpuTemperature = !cpuTemps.isEmpty ? cpuAvg : (allCPUTemps.max() ?? 0.0)
+        let newCPUTemp = ThermalSignalPolicy.representativeTemperature(
+            category: .cpu,
+            values: allCPUTemps
+        ) ?? 0.0
+        if TelemetryPublicationPolicy.shouldPublishTemperature(previous: self.cpuTemperature, next: newCPUTemp) {
+            self.cpuTemperature = newCPUTemp
+        }
 
         // Store maximum temperature
-        self.maxTemperature = sensors.map(\.temperature).max() ?? 0.0
+        let newMaxTemp = sensors.map(\.temperature)
+            .filter { ThermalSignalPolicy.validTemperatureRange.contains($0) }
+            .max() ?? 0.0
+        if TelemetryPublicationPolicy.shouldPublishTemperature(previous: self.maxTemperature, next: newMaxTemp) {
+            self.maxTemperature = newMaxTemp
+        }
 
         // Store category averages
-        self.categoryTemperatureAverages = Dictionary(uniqueKeysWithValues: SensorCategory.allCases.compactMap { category in
+        let newCategoryAverages = Dictionary(uniqueKeysWithValues: SensorCategory.allCases.compactMap { (category: SensorCategory) -> (SensorCategory, Double)? in
             let values = sensors
                 .filter { $0.category == category && $0.temperature.isFinite && $0.temperature >= 5 }
                 .map(\.temperature)
             guard !values.isEmpty else { return nil }
             return (category, values.reduce(0, +) / Double(values.count))
         })
+        if self.categoryTemperatureAverages != newCategoryAverages {
+            self.categoryTemperatureAverages = newCategoryAverages
+        }
+        let newCategoryRepresentatives = Dictionary(
+            uniqueKeysWithValues: SensorCategory.allCases.compactMap {
+                (category: SensorCategory) -> (SensorCategory, Double)? in
+                let values = sensors
+                    .filter { $0.category == category }
+                    .map(\.temperature)
+                guard let value = ThermalSignalPolicy.representativeTemperature(
+                    category: category,
+                    values: values
+                ) else { return nil }
+                return (category, value)
+            }
+        )
+        if categoryTemperatureRepresentatives != newCategoryRepresentatives {
+            categoryTemperatureRepresentatives = newCategoryRepresentatives
+        }
 
         // Compute Composite weighted temperature (Dynamic Weight Boosting)
         var components: [(avg: Double, baseWeight: Double)] = []
@@ -1381,8 +1632,12 @@ final class FanMonitorService: ObservableObject {
         if ssdAvg > 0 { components.append((ssdAvg, 0.15)) }
         if batAvg > 0 { components.append((batAvg, 0.10)) }
 
+        let calculatedComposite: Double
         guard !components.isEmpty else {
-            self.compositeTemperature = self.maxTemperature
+            calculatedComposite = newMaxTemp
+            if TelemetryPublicationPolicy.shouldPublishTemperature(previous: self.compositeTemperature, next: calculatedComposite) {
+                self.compositeTemperature = calculatedComposite
+            }
             return
         }
 
@@ -1399,7 +1654,14 @@ final class FanMonitorService: ObservableObject {
             totalWeight += weight
         }
 
-        self.compositeTemperature = totalWeight > 0 ? weightedSum / totalWeight : self.maxTemperature
+        calculatedComposite = totalWeight > 0 ? weightedSum / totalWeight : newMaxTemp
+        if TelemetryPublicationPolicy.shouldPublishTemperature(previous: self.compositeTemperature, next: calculatedComposite) {
+            self.compositeTemperature = calculatedComposite
+        }
+    }
+
+    func representativeTemperature(for category: SensorCategory) -> Double? {
+        categoryTemperatureRepresentatives[category]
     }
 
     func exportHistoryCSV() {
@@ -1614,6 +1876,7 @@ final class FanMonitorService: ObservableObject {
     private func handleWakeFromSleep() {
         AppLogger.monitor.info("System awake; reopening SMC and reconciling the control lease")
         isSystemSleeping = false
+        processMonitor.isSuspended = false
         forceControlReconciliation = true
         isConnected = false
         lastConnectionAttempt = .distantPast
@@ -1653,6 +1916,9 @@ final class FanMonitorService: ObservableObject {
         guard !isSystemSleeping else { return }
         AppLogger.monitor.info("System sleeping; handing all fans back to macOS")
         isSystemSleeping = true
+        processMonitor.isSuspended = true
+        learningEngine.finishActiveObservations()
+        learningEngine.flushPendingSave()
         forceControlReconciliation = true
         pollTask?.cancel()
 
@@ -1669,6 +1935,7 @@ final class FanMonitorService: ObservableObject {
     private func handleScreenSleep() {
         AppLogger.monitor.info("Screen sleeping; polling reduced to 15 seconds")
         isScreenAsleep = true
+        processMonitor.isSuspended = true
         forceControlReconciliation = true
         let fanIDs = fans.map(\.id)
         Task { @MainActor [weak self] in
@@ -1687,6 +1954,7 @@ final class FanMonitorService: ObservableObject {
     private func handleScreenWake() {
         AppLogger.monitor.info("Screen awake; restoring normal polling and smart control")
         isScreenAsleep = false
+        processMonitor.isSuspended = false
         forceControlReconciliation = true
         requestPoll()
         updateTimerInterval()
@@ -1720,51 +1988,51 @@ final class FanMonitorService: ObservableObject {
         ]
 
         sensors = [
-            TemperatureSensor(id: "Tp0T", name: "CPU promedio", category: .cpu, temperature: 54.8, icon: "cpu"),
-            TemperatureSensor(id: "TC0P", name: "CPU núcleo P", category: .cpu, temperature: 57.1, icon: "cpu"),
-            TemperatureSensor(id: "TC0E", name: "CPU núcleo E", category: .cpu, temperature: 51.9, icon: "cpu"),
+            TemperatureSensor(id: "Tp0T", name: "CPU Average", category: .cpu, temperature: 54.8, icon: "cpu"),
+            TemperatureSensor(id: "TC0P", name: "CPU Performance Core", category: .cpu, temperature: 57.1, icon: "cpu"),
+            TemperatureSensor(id: "TC0E", name: "CPU Efficiency Core", category: .cpu, temperature: 51.9, icon: "cpu"),
             TemperatureSensor(id: "Tg0f", name: "GPU", category: .gpu, temperature: 50.6, icon: "personalhotspot"),
-            TemperatureSensor(id: "TG0P", name: "GPU proximidad", category: .gpu, temperature: 48.7, icon: "personalhotspot"),
-            TemperatureSensor(id: "TM0P", name: "Memoria unificada", category: .memory, temperature: 46.2, icon: "memorychip"),
-            TemperatureSensor(id: "TM1P", name: "Controlador de memoria", category: .memory, temperature: 47.4, icon: "memorychip"),
-            TemperatureSensor(id: "TH0A", name: "SSD principal", category: .ssd, temperature: 42.3, icon: "internaldrive"),
-            TemperatureSensor(id: "TB0T", name: "Batería", category: .battery, temperature: 33.4, icon: "battery.100"),
-            TemperatureSensor(id: "Ta0P", name: "Ambiente interior", category: .ambient, temperature: 29.8, icon: "thermometer.medium")
+            TemperatureSensor(id: "TG0P", name: "GPU Proximity", category: .gpu, temperature: 48.7, icon: "personalhotspot"),
+            TemperatureSensor(id: "TM0P", name: "Unified Memory", category: .memory, temperature: 46.2, icon: "memorychip"),
+            TemperatureSensor(id: "TM1P", name: "Memory Controller", category: .memory, temperature: 47.4, icon: "memorychip"),
+            TemperatureSensor(id: "TH0A", name: "Primary SSD", category: .ssd, temperature: 42.3, icon: "internaldrive"),
+            TemperatureSensor(id: "TB0T", name: "Battery", category: .battery, temperature: 33.4, icon: "battery.100"),
+            TemperatureSensor(id: "Ta0P", name: "Ambient", category: .ambient, temperature: 29.8, icon: "thermometer.medium")
         ]
 
         let now = Date()
-        let chartSensors = [
-            ("Tp0T", 50.8, 0.18),
-            ("Tg0f", 47.9, 0.13),
-            ("TH0A", 40.9, 0.06),
-            ("TB0T", 32.8, 0.025)
-        ]
-
         for sample in 0..<40 {
             let secondsAgo = Double(39 - sample) * 3
             let timestamp = now.addingTimeInterval(-secondsAgo)
-            for (sensorID, baseline, rise) in chartSensors {
-                let wave = sin(Double(sample) * 0.42) * 0.65
-                temperatureHistoryBuffer.append(
-                    TemperatureDataPoint(
-                        timestamp: timestamp,
-                        sensorId: sensorID,
-                        temperature: baseline + (Double(sample) * rise / 3) + wave
-                    )
-                )
-            }
-
             compositeTempHistoryBuffer.append(
                 TemperatureDataPoint(
                     timestamp: timestamp,
-                    sensorId: "composite",
+                    sensorId: ThermalHistorySeriesID.composite,
                     temperature: 47.8 + Double(sample) * 0.085 + sin(Double(sample) * 0.35) * 0.5
                 )
             )
+            maximumTempHistoryBuffer.append(
+                TemperatureDataPoint(
+                    timestamp: timestamp,
+                    sensorId: ThermalHistorySeriesID.maximum,
+                    temperature: 52.5 + Double(sample) * 0.12 + sin(Double(sample) * 0.31) * 0.8
+                )
+            )
+            persistedActualRPMHistory.append(FanRPMDataPoint(
+                timestamp: timestamp,
+                seriesID: "rpm.actual",
+                rpm: 2_900 + Double(sample) * 13 + sin(Double(sample) * 0.4) * 80
+            ))
+            persistedTargetRPMHistory.append(FanRPMDataPoint(
+                timestamp: timestamp,
+                seriesID: "rpm.target",
+                rpm: 3_100 + Double(sample) * 16
+            ))
         }
 
+        learningEngine.configurePreviewLearningData(now: now)
         recalculateDerivedThermalMetrics()
-        publishHistoryForDashboard()
+        publishHistoryForDashboard(force: true)
     }
 }
 
@@ -1837,6 +2105,7 @@ final class ThermalAIController {
         minRPM: Double,
         maxRPM: Double,
         isHeavyWorkloadActive: Bool = false,
+        isGamerModeActive: Bool = false,
         isOnBattery: Bool = false,
         ambientOffset: Double = 0.0,
         comfortTempOffset: Double = 0.0,
@@ -1850,39 +2119,34 @@ final class ThermalAIController {
         let dTdt  = (currentTemp - lastTemp) / dt   // °C/s
         lastTemp  = currentTemp
 
-        // ── 2. Umbrales según fuente de energía ───────────────────────
+        // ── 2. Umbrales según fuente de energía y modo gamer ──────────
         let preference = min(max(coolingPreference, 0), 1)
         let preferenceOffset = (0.5 - preference) * 10.0
-        let comfortTemp  = (isOnBattery ? batteryComfortTemp   : baseComfortTemp) + ambientOffset * 0.60 + comfortTempOffset + preferenceOffset
-        let silentTemp   = (isOnBattery ? batteryAcousticSilent : baseAcousticSilentTemp) + ambientOffset * 0.50 + preferenceOffset * 0.7
-        let stressTemp   = baseThermalStressTemp
+        let gamerOffset = isGamerModeActive ? -6.0 : 0.0
+        let comfortTemp  = (isOnBattery ? batteryComfortTemp : baseComfortTemp) + ambientOffset * 0.60 + comfortTempOffset + preferenceOffset + gamerOffset
+        let silentTemp   = (isOnBattery ? batteryAcousticSilent : baseAcousticSilentTemp) + ambientOffset * 0.50 + preferenceOffset * 0.7 + gamerOffset
+        let stressTemp   = isGamerModeActive ? 68.0 : baseThermalStressTemp
         let battDamp     = isOnBattery ? 0.7 : 1.0
 
         // ── 3. Error PID ──────────────────────────────────────────────
         let error = currentTemp - comfortTemp
 
         // ── 4. Fuzzy gain scheduling con bias adaptativo ──────────────
-        //
-        // Calentando rápido (>1.5°C/s) → Kd alto para reacción rápida
-        // Estado estable                → ganancias base
-        // Enfriando (<-1.0°C/s)         → amortiguación acústica
-        //
         var kp, kd: Double
-        let ki: Double = 0.002  // Integral fija: pequeña para evitar windup
+        let ki: Double = 0.002
 
         if dTdt > 1.5 {
             kp = (0.05 + kpBias) * battDamp
             kd = (0.35 + kdBias) * battDamp
-        } else if dTdt < -1.0 {
-            kp = (0.01 + kpBias) * battDamp
-            kd = (0.05 + kdBias) * battDamp
+        } else if dTdt < -0.8 {
+            kp = (0.015 + kpBias) * battDamp
+            kd = (0.08 + kdBias) * battDamp
         } else {
             kp = (0.03 + kpBias) * battDamp
             kd = (0.15 + kdBias) * battDamp
         }
 
-        // App pesada activa → boost proporcional para respuesta más ágil
-        if isHeavyWorkloadActive { kp = min(kp * 1.3, 0.15) }
+        if isHeavyWorkloadActive || isGamerModeActive { kp = min(kp * 1.35, 0.18) }
 
         // ── 5. Integrador con anti-windup ─────────────────────────────
         errorAccumulator = max(
@@ -1892,52 +2156,41 @@ final class ThermalAIController {
         // ── 6. Salida PID (fracción 0..1 del rango de RPM) ───────────
         var output = (kp * error) + (ki * errorAccumulator) + (kd * dTdt)
 
-        // ── 7. PISO DE PRE-RAMP PREDICTIVO (novedad central v2.0) ────
-        //
-        // Si el motor de aprendizaje sabe que esta app históricamente
-        // calienta el chip, establecemos un RPM mínimo AHORA, antes de
-        // que la temperatura empiece a subir.
-        //
-        // Esto convierte el control de REACTIVO → PREDICTIVO.
-        //
-        // Ejemplo: Xcode abre → aprendizaje dice "suele ir a 3.200 RPM
-        // en 45s, con 80% confianza" → ponemos piso en 2.560 RPM
-        // (3.200 × 0.80) de inmediato, aunque la temp sea 52°C.
-        //
-        if predictedPreRampRPM > minRPM && predictionConfidence >= 0.3 {
+        // ── Desaceleración acústica suave si está enfriando rápido ─────
+        if dTdt < -0.15 && currentTemp < 88.0 && output > 0.45 {
+            output = max(output * 0.88, 0.40)
+        }
+
+        // ── 7. PISO DE PRE-RAMP PREDICTIVO ───────────────────────────
+        if predictedPreRampRPM > minRPM && (predictionConfidence >= 0.15 || isGamerModeActive) {
             let rpmRange     = max(maxRPM - minRPM, 1.0)
-            // Convertir RPM absoluto recomendado a fracción 0..1
             let preRampFrac  = (predictedPreRampRPM - minRPM) / rpmRange
-            // Escalar por confianza: baja conf → piso suave; alta → completo
-            let weightedFloor = preRampFrac * min(predictionConfidence, 1.0)
+            let weightedFloor = preRampFrac * min(max(predictionConfidence, isGamerModeActive ? 0.75 : 0.3), 1.0)
             output = max(output, weightedFloor)
         }
 
-        // ── 8. Reglas de frontera (mayor prioridad tras seguridad) ────
-
-        // Garantía de cabecera térmica (complementa al pre-ramp predictivo):
+        // ── 8. Reglas de frontera ────────────────────────────────────
         let headroomFloor = ThermalHeadroom.guaranteedMinRPM(
             temp: currentTemp, minRPM: minRPM, maxRPM: maxRPM
         )
         let headroomFraction = (headroomFloor - minRPM) / max(maxRPM - minRPM, 1.0)
         output = max(output, headroomFraction)
 
-        if currentTemp <= silentTemp && dTdt < 1.0 {
-            // Sistema frío y sin subida rápida → privilegiar silencio
+        if isGamerModeActive {
+            output = max(output, 0.35)
+        }
+
+        if currentTemp <= silentTemp && dTdt < 1.0 && !isGamerModeActive {
             if isHeavyWorkloadActive && currentTemp > (silentTemp - 10.0) {
-                // App-aware: mantener piso suave del 30% aunque esté frío
                 output = max(output, 0.30)
             } else if predictedPreRampRPM <= minRPM {
-                // Sin predicción activa: silencio total, resetear integral
                 output = 0.0
                 errorAccumulator = 0.0
             }
-            // Si predicción activa → el piso del paso 7 ya lo maneja
         }
 
         if currentTemp >= stressTemp {
-            // Temperatura de estrés térmico → enfriamiento garantizado ≥65%
-            output = max(output, 0.65)
+            output = max(output, isGamerModeActive ? 0.75 : 0.65)
         }
 
         // ── 9. Clamp y mapeo a RPM absoluto ──────────────────────────

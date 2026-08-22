@@ -17,6 +17,20 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
     var id: String { self.rawValue }
 
+    var localeIdentifier: String {
+        switch self {
+        case .auto: return Locale.current.identifier
+        case .es: return "es_ES"
+        case .en: return "en_US"
+        case .zh: return "zh_Hans"
+        case .fr: return "fr_FR"
+        case .de: return "de_DE"
+        case .pt: return "pt_BR"
+        case .it: return "it_IT"
+        case .ja: return "ja_JP"
+        }
+    }
+
     var displayName: String {
         switch self {
         case .auto:
@@ -74,12 +88,24 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
     func translate(_ key: String) -> String {
         let lang = currentLanguage
         if lang == .es {
-            return key
+            return Self.translations[.es]?[key] ?? key
         }
         return Self.translations[lang]?[key] ?? Self.translations[.en]?[key] ?? key
     }
 
     private static let translations: [AppLanguage: [String: String]] = [
+        .es: [
+            "Detección Automática": "Detección automática",
+            "Forzar: Con Ventilador": "Forzar: con ventilador",
+            "Forzar: Sin Ventilador (Solo Monitoreo)": "Forzar: sin ventilador (solo monitoreo)",
+            "Funciones Inteligentes": "Funciones inteligentes",
+            "Control Pro y Predictive Cooling": "Control avanzado y refrigeración predictiva",
+            "Barra de Menú": "Barra de menús",
+            "Intervalo de Lectura": "Intervalo de lectura",
+            "Monitoreo SMC": "Lectura de sensores SMC",
+            "Versión %@ • Apple Silicon Native": "Versión %@ • Nativa para Apple Silicon",
+            "Compilada el %@ · build %@": "Compilada el %@ · build %@"
+        ],
         .en: [
             // --- General & Common ---
             "Ajustes": "Settings",
@@ -91,6 +117,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "General",
             "Acerca de": "About",
             "Nombre": "Name",
+            "Vista": "View",
             "Todos": "All",
             "Salir": "Quit",
             "Importar": "Import",
@@ -155,12 +182,29 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Generar paquete de soporte": "Generate support package",
             "Compatibilidad y diagnóstico": "Compatibility & diagnostics",
             "Versión %@ • Apple Silicon Native": "Version %@ • Apple Silicon Native",
+            "Compilada el %@ · build %@": "Built %@ · build %@",
             "Acuerdo de usuario y privacidad": "User agreement & privacy",
             "Eliminar componente privilegiado": "Remove privileged component",
             "Restaurar y eliminar": "Restore and remove",
             "Los ventiladores volverán a Automático y se anulará el registro del servicio XPC administrado por macOS. La app continuará funcionando en modo de solo monitoreo.": "Fans will revert to Automatic and the macOS-managed XPC service will be unregistered. The app will continue working in monitoring-only mode.",
             "Idioma": "Language",
             "Automático (Sistema)": "Automatic (System)",
+            "Sección": "Section",
+            "Control": "Control",
+            "Diagnóstico": "Diagnostics",
+            "No disponible": "Unavailable",
+            "Compatible": "Compatible",
+            "Compatibilidad limitada": "Limited compatibility",
+            "Protegido": "Protected",
+            "Protegida": "Protected",
+            "Último guardado": "Last saved",
+            "Copia de seguridad": "Backup",
+            "Disponible": "Available",
+            "Pendiente": "Pending",
+            "Creada por Diego Verdezoto · Team STAT": "Created by Diego Verdezoto · Team STAT",
+            "Repositorio y Releases": "Repository & Releases",
+            "Ver versiones en GitHub": "View releases on GitHub",
+            "Descarga las nuevas versiones, consulta el código fuente y las notas de actualización oficiales en GitHub.": "Download new versions and view the source code and official release notes on GitHub.",
 
             // --- DashboardView ---
             "Sensores": "Sensors",
@@ -169,7 +213,9 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "Auto",
             "Silencioso": "Silent",
             "Inteligente": "Smart",
+            "Gamer": "Gamer",
             "Inteligente local": "Local Smart",
+            "Perfil inteligente": "Smart profile",
             "Rendimiento": "Performance",
             "No se pudo cambiar la velocidad": "Could not change speed",
             "El cambio no pudo completarse.": "The change could not be completed.",
@@ -192,6 +238,20 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Temperatura compuesta": "Composite temperature",
             "Índice térmico combinado de los sensores activos": "Combined thermal index of active sensors",
             "Historial térmico": "Thermal history",
+            "Temperatura, RPM y decisiones del motor inteligente": "Temperature, RPM, and smart-engine decisions",
+            "Intervalo": "Range",
+            "Respuesta de ventiladores": "Fan response",
+            "Gráfico del historial térmico": "Thermal history chart",
+            "Gráfico de RPM reales y objetivo": "Actual and target RPM chart",
+            "Actividad inteligente verificable": "Verifiable smart activity",
+            "Intervalo %@ · mínimo %@ °C · pico %@ °C · %d eventos inteligentes": "Range %@ · minimum %@ °C · peak %@ °C · %d smart events",
+            "RPM objetivo": "Target RPM",
+            "RPM real": "Actual RPM",
+            "No expuesto": "Not exposed",
+            "Este Mac no publica un sensor SSD accesible mediante SMC; no es una falla de la unidad.": "This Mac does not publish an SSD sensor accessible through SMC; this is not a drive failure.",
+            "Sensor no disponible": "Sensor unavailable",
+            "Este modelo de Mac no expone temperatura SSD a aplicaciones.": "This Mac model does not expose SSD temperature to applications.",
+            "Temperatura SSD": "SSD temperature",
             "Últimos dos minutos de los sensores principales": "Last two minutes of main sensors",
             "Pico %d°C": "Peak %d°C",
             "Abrir ajustes": "Open settings",
@@ -220,9 +280,19 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Flujo en vivo entre ventiladores y componentes": "Live flow between fans and components",
             "Datos en vivo": "Live data",
             "Sin conexión": "Disconnected",
+            "MEMORIA UNIFICADA": "UNIFIED MEMORY",
+            "Punto más caliente": "Hottest point",
+            "Punto más caliente %@ °C": "Hottest point %@ °C",
+            "Ajuste preventivo según el historial térmico": "Preventive adjustment based on thermal history",
+            "Últimas 24 horas: punto más caliente y temperatura compuesta": "Last 24 hours: hottest point and composite temperature",
 
             // --- ThermalForecastWidget ---
             "Pronóstico térmico": "Thermal forecast",
+            "Pronóstico del punto más caliente": "Hottest-point forecast",
+            "en 30 s": "in 30 s",
+            "en 60 s": "in 60 s",
+            "hasta 75 °C": "to 75 °C",
+            "Temperatura de estrés inminente — ventiladores acelerando": "Imminent stress temperature — fans accelerating",
             "en 30s": "in 30s",
             "en 60s": "in 60s",
             "hasta 75°C": "to 75°C",
@@ -283,7 +353,41 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "perfiladas": "profiled",
             "sesiones reales": "real sessions",
             "Activar/desactivar el aprendizaje adaptativo": "Enable/disable adaptive learning",
+            "Aprendizaje pausado": "Learning paused",
+            "Actívalo desde las estadísticas del motor": "Enable it from the engine insights",
+            "Aprendiendo ahora": "Learning now",
+            "Modelo aprendido actuando": "Learned model active",
+            "Aprendizaje local activo": "Local learning active",
+            "Listo para aprender": "Ready to learn",
+            "Memoria del aprendizaje": "Learning memory",
+            "Guardado %@": "Saved %@",
+            "Se guardará con la primera muestra": "It will be saved with the first sample",
+            "Copia de seguridad disponible": "Backup available",
+            "Preparando copia de seguridad": "Preparing backup",
+            "Los perfiles, la regresión y el ajuste PID se validan antes de cargar y conservan automáticamente una generación anterior.": "Profiles, regression, and PID tuning are validated before loading and automatically preserve a previous generation.",
+            "Observación guardada": "Observation saved",
+            "Muestra %d · pico %@ °C · promedio %d RPM": "Sample %d · peak %@ °C · average %d RPM",
+            "Predicción preparada": "Prediction prepared",
+            "Espera %@ °C · pre-rampa %d RPM · confianza %d %%": "Expected %@ °C · pre-ramp %d RPM · confidence %d%%",
+            "Decisión inteligente aplicada": "Smart decision applied",
+            "%@ · objetivo %d RPM · confianza %d %%": "%@ · target %d RPM · confidence %d%%",
+            "Aprendizaje recuperado": "Learning recovered",
+            "Se restauró automáticamente la última copia válida.": "The latest valid backup was restored automatically.",
+            "El archivo principal estaba dañado y se recuperó desde la copia de seguridad.": "The primary file was damaged and was recovered from the backup.",
+            "No se pudo abrir el aprendizaje ni su copia de seguridad.": "Learning data and its backup could not be opened.",
+            "No se pudo guardar el aprendizaje local.": "Local learning data could not be saved.",
+            "Observando %@ · próxima muestra en %d min": "Observing %@ · next sample in %d min",
+            "%@ · piso preventivo %d RPM": "%@ · preventive floor %d RPM",
+            "%d observaciones · %d apps · última: %@": "%d observations · %d apps · latest: %@",
+            "Detectará una app demandante y mostrará el progreso aquí": "A demanding app will be detected and progress will appear here",
+            "%d min observados · guardará una muestra continua en %d min": "%d min observed · continuous sample saved in %d min",
+            "Si la carga termina antes, la observación se guarda desde los 15 segundos. Durante usos largos el modelo consolida una muestra cada cinco minutos y continúa aprendiendo.": "If the load ends sooner, the observation is saved after 15 seconds. During long workloads the model consolidates a sample every five minutes and keeps learning.",
             "Regresión online explicable": "Explainable online regression",
+            "Red Neuronal Térmica On-Device (IA)": "On-Device Thermal Neural Network (AI)",
+            "%d %% Confianza IA": "%d%% AI confidence",
+            "%d pasadas neuronales": "%d neural passes",
+            "Precisión: %@": "Accuracy: %@",
+            "Perceptrón multicapa (MLP) con activación GELU entrenado localmente. Modela patrones térmicos y acoplamiento CPU/GPU en tiempo real sin nube ni telemetría.": "Locally trained multilayer perceptron (MLP) with GELU activation. It models thermal patterns and CPU/GPU coupling in real time without cloud services or telemetry.",
             "de madurez": "maturity",
             "muestras entrenadas": "samples trained",
             "Error RMSE %@ °C": "RMSE Error %@ °C",
@@ -305,6 +409,9 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Eventos térmicos críticos (>92°C)": "Critical thermal events (>92°C)",
             "ciclos analizados en total": "total cycles analyzed",
             "Datos insuficientes": "Not enough data",
+            "Excelente": "Excellent",
+            "Aceptable": "Acceptable",
+            "Bajo Enfriamiento": "Needs tuning",
             "No hay apps vigiladas.": "No watched apps.",
             "%d apps vigiladas": "%d watched apps",
             "Incluye: %@": "Includes: %@",
@@ -312,7 +419,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Ganancias aprendidas": "Learned gains",
             "Perfiles Térmicos Aprendidos": "Learned Thermal Profiles",
             "Sin datos aprendidos aún": "No learned data yet",
-            "Activa el modo Inteligente y usa apps demandantes como Xcode, Blender, Final Cut o LM Studio. Tras tres sesiones reales de al menos 15 segundos, el modelo podrá actuar con una confianza inicial verificable.": "Activate Smart mode and use demanding apps like Xcode, Blender, Final Cut, or LM Studio. After three real sessions of at least 15 seconds, the model can act with verifiable initial confidence.",
+            "Activa el modo Inteligente y usa apps demandantes como Xcode, Blender, Final Cut o LM Studio. El modelo guarda una observación cuando termina la carga y, durante usos largos, cada cinco minutos. Tras tres observaciones podrá actuar con una confianza inicial verificable.": "Activate Smart mode and use demanding apps like Xcode, Blender, Final Cut, or LM Studio. The model saves an observation when the load ends and every five minutes during long workloads. After three observations it can act with verifiable initial confidence.",
             "Pico: %@  ·  Pre-ramp: %d RPM  ·  aprendido %d×": "Peak: %@  ·  Pre-ramp: %d RPM  ·  learned %d×",
             "Temp pico": "Peak temp",
             "RPM típico": "Typical RPM",
@@ -390,6 +497,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Detección automática": "Automatic detection"
         ],
         .zh: [
+            "Compilada el %@ · build %@": "%@ 构建 · build %@",
             "Ajustes": "设置",
             "Cerrar": "关闭",
             "Guardar": "保存",
@@ -399,6 +507,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "通用",
             "Acerca de": "关于",
             "Nombre": "名称",
+            "Vista": "视图",
             "Todos": "全部",
             "Salir": "退出",
             "Importar": "导入",
@@ -451,6 +560,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "自动",
             "Silencioso": "静音",
             "Inteligente": "智能",
+            "Gamer": "游戏模式",
             "Inteligente local": "本地智能",
             "Rendimiento": "性能",
             "SMC conectado": "SMC 已连接",
@@ -513,6 +623,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Adaptativo": "自适应"
         ],
         .fr: [
+            "Compilada el %@ · build %@": "Compilée le %@ · build %@",
             "Ajustes": "Réglages",
             "Cerrar": "Fermer",
             "Guardar": "Enregistrer",
@@ -522,6 +633,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "Général",
             "Acerca de": "À propos",
             "Nombre": "Nom",
+            "Vista": "Vue",
             "Todos": "Tout",
             "Salir": "Quitter",
             "Importar": "Importer",
@@ -574,6 +686,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "Auto",
             "Silencioso": "Silencieux",
             "Inteligente": "Intelligent",
+            "Gamer": "Gamer",
             "Inteligente local": "Intelligent local",
             "Rendimiento": "Performance",
             "SMC conectado": "SMC connecté",
@@ -636,6 +749,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Adaptativo": "Adaptatif"
         ],
         .de: [
+            "Compilada el %@ · build %@": "Erstellt am %@ · Build %@",
             "Ajustes": "Einstellungen",
             "Cerrar": "Schließen",
             "Guardar": "Speichern",
@@ -645,6 +759,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "Allgemein",
             "Acerca de": "Über",
             "Nombre": "Name",
+            "Vista": "Ansicht",
             "Todos": "Alle",
             "Salir": "Beenden",
             "Importar": "Importieren",
@@ -697,6 +812,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "Auto",
             "Silencioso": "Leise",
             "Inteligente": "Intelligent",
+            "Gamer": "Gamer",
             "Inteligente local": "Lokal intelligent",
             "Rendimiento": "Leistung",
             "SMC conectado": "SMC verbunden",
@@ -759,6 +875,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Adaptativo": "Adaptiv"
         ],
         .pt: [
+            "Compilada el %@ · build %@": "Compilada em %@ · build %@",
             "Ajustes": "Ajustes",
             "Cerrar": "Fechar",
             "Guardar": "Salvar",
@@ -768,6 +885,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "Geral",
             "Acerca de": "Sobre",
             "Nombre": "Nome",
+            "Vista": "Vista",
             "Todos": "Todos",
             "Salir": "Encerrar",
             "Importar": "Importar",
@@ -820,6 +938,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "Auto",
             "Silencioso": "Silencioso",
             "Inteligente": "Inteligente",
+            "Gamer": "Gamer",
             "Inteligente local": "Inteligente local",
             "Rendimiento": "Desempenho",
             "SMC conectado": "SMC conectado",
@@ -882,6 +1001,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Adaptativo": "Adaptativo"
         ],
         .it: [
+            "Compilada el %@ · build %@": "Compilata il %@ · build %@",
             "Ajustes": "Impostazioni",
             "Cerrar": "Chiudi",
             "Guardar": "Salva",
@@ -891,6 +1011,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "Generale",
             "Acerca de": "Info",
             "Nombre": "Nome",
+            "Vista": "Vista",
             "Todos": "Tutti",
             "Salir": "Esci",
             "Importar": "Importa",
@@ -943,6 +1064,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "Auto",
             "Silencioso": "Silenzioso",
             "Inteligente": "Intelligente",
+            "Gamer": "Gamer",
             "Inteligente local": "Intelligente locale",
             "Rendimiento": "Prestazioni",
             "SMC conectado": "SMC connesso",
@@ -1005,6 +1127,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Adaptativo": "Adattivo"
         ],
         .ja: [
+            "Compilada el %@ · build %@": "%@ ビルド · build %@",
             "Ajustes": "設定",
             "Cerrar": "閉じる",
             "Guardar": "保存",
@@ -1014,6 +1137,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "General": "一般",
             "Acerca de": "情報",
             "Nombre": "名前",
+            "Vista": "表示",
             "Todos": "すべて",
             "Salir": "終了",
             "Importar": "インポート",
@@ -1066,6 +1190,7 @@ final class LanguageManager: ObservableObject, @unchecked Sendable {
             "Auto": "自動",
             "Silencioso": "静音",
             "Inteligente": "スマート",
+            "Gamer": "ゲーマー",
             "Inteligente local": "ローカルスマート",
             "Rendimiento": "パフォーマンス",
             "SMC conectado": "SMC 接続中",

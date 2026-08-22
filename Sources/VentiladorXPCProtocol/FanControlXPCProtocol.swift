@@ -8,7 +8,7 @@ public enum FanControlXPC {
     public static let mainExecutableName = "VentiladorMacOS"
     public static let watchdogTimeout: TimeInterval = 12
     public static let controlOperationTimeout: TimeInterval = 12
-    public static let helperSchemaVersion = 10
+    public static let helperSchemaVersion = 11
 }
 
 /// Shared fail-safe policy for AC/battery transitions. Both the GUI and the

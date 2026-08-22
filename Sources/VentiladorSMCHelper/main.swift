@@ -218,6 +218,8 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
     private let powerTransitionInterlock = PowerTransitionInterlock()
     private var powerTransitionResetCount = 0
     private var powerTransitionHandoffSucceeded = true
+    private var lastAutomaticRecoverySucceeded = false
+    private var lastAutomaticRecoveryReason = "daemon-initializing"
 
     override init() {
         super.init()
@@ -451,8 +453,12 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
                 "watchdogTimeoutSeconds": FanControlXPC.watchdogTimeout,
                 "watchdogResetCount": watchdogResetCount,
                 "powerTransitionResetCount": powerTransitionResetCount,
+                // The hand-off key records the immediate first attempt. Recovery
+                // keys report whether a later watchdog retry actually restored Auto.
                 "powerTransitionHandoffSucceeded": powerTransitionHandoffSucceeded,
                 "automaticRecoveryPending": automaticRecoveryPending,
+                "lastAutomaticRecoverySucceeded": lastAutomaticRecoverySucceeded,
+                "lastAutomaticRecoveryReason": lastAutomaticRecoveryReason,
                 "powerTransitionSafetyActive": PowerTransitionSafetyPolicy.isActive(
                     remainingSeconds: safetyRemaining
                 ),
@@ -664,6 +670,8 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
     private func resetAllFansLocked(reason: String) -> Bool {
         guard smc.open(), let count = smc.readFanCount() else {
             automaticRecoveryPending = true
+            lastAutomaticRecoverySucceeded = false
+            lastAutomaticRecoveryReason = reason
             helperLog.fault("Could not verify automatic fan control; reason=\(reason, privacy: .public)")
             return false
         }
@@ -672,6 +680,8 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
             manualFanIndices.removeAll()
             pendingFanTargets.removeAll()
             automaticRecoveryPending = false
+            lastAutomaticRecoverySucceeded = true
+            lastAutomaticRecoveryReason = reason
             controlGeneration &+= 1
             helperLog.info("No physical fans reported; automatic control is trivially safe")
             return true
@@ -686,6 +696,8 @@ private final class FanControlDaemon: NSObject, FanControlXPCProtocol, @unchecke
         manualFanIndices = failedIndices
         pendingFanTargets.removeAll()
         automaticRecoveryPending = !failedIndices.isEmpty
+        lastAutomaticRecoverySucceeded = failedIndices.isEmpty
+        lastAutomaticRecoveryReason = reason
         if failedIndices.isEmpty {
             _ = smc.endManualControlSession()
         }

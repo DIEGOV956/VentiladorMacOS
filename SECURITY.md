@@ -1,5 +1,7 @@
 # Seguridad de Ventilador macOS
 
+Alcance actual: **versión 3.3.4 (build 334)**, Apple Silicon y macOS 27 Golden Gate. Última revisión documental: **21 de agosto de 2026**.
+
 ## Arquitectura privilegiada
 
 - El monitoreo del SMC se realiza sin privilegios.
@@ -15,7 +17,7 @@
 
 ## Distribución
 
-La **Community Build** pública usa Hardened Runtime y firma ad-hoc, no contiene secretos del desarrollador y no está validada ni notarizada por Apple. Requiere aprobación manual de Gatekeeper y debe distribuirse únicamente con un SHA-256 publicado. Si el proyecto incorpora en el futuro un canal Developer ID, app, helper y DMG deberán usar la misma identidad, timestamp, notarización y stapling; ese canal también habilitará el manifiesto firmado y la verificación de firma, versión y hash antes de ofrecer un instalador.
+La **Community Build** pública usa Hardened Runtime y firma ad-hoc, no contiene certificados, claves privadas ni secretos del desarrollador y no está validada ni notarizada por Apple. Requiere aprobación manual de Gatekeeper y debe distribuirse únicamente con un SHA-256 publicado. Si el proyecto incorpora en el futuro un canal Developer ID, app, helper y DMG deberán usar la misma identidad, timestamp, notarización y stapling; ese canal también habilitará el manifiesto firmado y la verificación de firma, versión y hash antes de ofrecer un instalador.
 
 ## Riesgo residual
 

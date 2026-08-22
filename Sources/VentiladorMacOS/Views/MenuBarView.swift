@@ -13,7 +13,7 @@ private enum MenuBarModeChoice: Hashable {
     init(mode: FanMode?) {
         switch mode {
         case .auto: self = .automatic
-        case .smart: self = .smart
+        case .smart, .gamer: self = .smart
         case .manual: self = .manual
         case nil: self = .mixed
         }
@@ -482,19 +482,24 @@ struct MenuBarView: View {
 
     private var modeColor: Color {
         switch unifiedMode {
-        case .auto: .blue
-        case .smart: .purple
-        case .manual: .orange
-        case nil: .secondary
+        case .auto: return .blue
+        case .smart, .gamer:
+            return monitor.profileStore.selectedProfile?.name == "Gamer" ? .purple : .cyan
+        case .manual: return .orange
+        case nil: return .secondary
         }
     }
 
     private func modeTitle(for mode: FanMode?) -> String {
         switch mode {
-        case .auto: "Auto".localized
-        case .smart: "Inteligente".localized
-        case .manual: "Manual".localized
-        case nil: "Mixto".localized
+        case .auto: return "Auto".localized
+        case .smart, .gamer:
+            if monitor.profileStore.selectedProfile?.name == "Gamer" {
+                return "Inteligente (Gamer)".localized
+            }
+            return "Inteligente".localized
+        case .manual: return "Manual".localized
+        case nil: return "Mixto".localized
         }
     }
 

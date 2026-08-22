@@ -132,6 +132,77 @@ enum ProcessCPUUsagePolicy {
     }
 }
 
+enum ProcessTreeInspectionPolicy {
+    static let activeRootThreshold = 0.015
+
+    static func isTranslationLayer(bundleID: String?, localizedName: String?) -> Bool {
+        let identity = [bundleID, localizedName]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        return identity.contains("crossover") ||
+            identity.contains("wineloader") ||
+            identity.contains("whisky") ||
+            identity.contains("wine") ||
+            identity.contains("portingkit") ||
+            identity.contains("porting kit")
+    }
+
+    static func isGamingOrEmulator(bundleID: String?, localizedName: String?) -> Bool {
+        let identity = [bundleID, localizedName]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        return isTranslationLayer(bundleID: bundleID, localizedName: localizedName) ||
+            identity.contains("steam") ||
+            identity.contains("epicgames") ||
+            identity.contains("epic games") ||
+            identity.contains("retroarch") ||
+            identity.contains("ppsspp") ||
+            identity.contains("rpcs3") ||
+            identity.contains("pcsx2") ||
+            identity.contains("dolphin") ||
+            identity.contains("ryujinx") ||
+            identity.contains("unity") ||
+            identity.contains("unreal") ||
+            identity.contains("halocampaign") ||
+            identity.contains("game")
+    }
+
+    static func isShaderCompilerOrRenderWorker(bundleID: String?, localizedName: String?) -> Bool {
+        let identity = [bundleID, localizedName]
+            .compactMap { $0?.lowercased() }
+            .joined(separator: " ")
+        return identity.contains("mtlcompiler") ||
+            identity.contains("metal") ||
+            identity.contains("winedevice") ||
+            identity.contains("clang") ||
+            identity.contains("swift-frontend")
+    }
+
+    static func shouldInspectChildren(
+        isWatched: Bool,
+        isPresentationActive: Bool,
+        rootCPUFraction: Double,
+        bundleID: String?,
+        localizedName: String?
+    ) -> Bool {
+        isWatched ||
+            isPresentationActive ||
+            rootCPUFraction >= activeRootThreshold ||
+            isTranslationLayer(bundleID: bundleID, localizedName: localizedName)
+    }
+
+    static func maximumChildCount(
+        isWatched: Bool,
+        bundleID: String?,
+        localizedName: String?
+    ) -> Int {
+        if isWatched || isTranslationLayer(bundleID: bundleID, localizedName: localizedName) {
+            return 128
+        }
+        return 32
+    }
+}
+
 // MARK: - Launch At Login Manager
 
 struct LaunchAtLoginManager {
@@ -420,6 +491,9 @@ struct ThermalContributor: Identifiable, Equatable, Sendable {
 final class ProcessMonitorService: ObservableObject {
     @Published var heavyProcessDetected: Bool = false
     @Published var detectedProcessName: String? = nil
+    @Published var isGamingProcessActive: Bool = false
+    @Published var detectedGameName: String? = nil
+    @Published var isShaderCompilerActive: Bool = false
     @Published private(set) var allActiveBundleIDs: [String] = []
     @Published private(set) var activeAppNames: [String: String] = [:]
     @Published private(set) var thermalContributors: [ThermalContributor] = []
@@ -427,6 +501,25 @@ final class ProcessMonitorService: ObservableObject {
         didSet {
             if isPresentationActive && shouldPublishContributors(latestContributors) {
                 thermalContributors = latestContributors
+            }
+            updateMonitoringSchedule()
+        }
+    }
+    var isSuspended = false {
+        didSet {
+            if isSuspended {
+                samplingTask?.cancel()
+                samplingTask = nil
+            } else if isEnabled {
+                sampleProcessUsage()
+            }
+            updateMonitoringSchedule()
+        }
+    }
+    var isBatteryPowered = false {
+        didSet {
+            if oldValue != isBatteryPowered {
+                updateMonitoringSchedule()
             }
         }
     }
@@ -439,6 +532,9 @@ final class ProcessMonitorService: ObservableObject {
                 stopMonitoring()
                 heavyProcessDetected = false
                 detectedProcessName  = nil
+                isGamingProcessActive = false
+                detectedGameName     = nil
+                isShaderCompilerActive = false
                 allActiveBundleIDs   = []
                 activeAppNames       = [:]
                 thermalContributors  = []
@@ -464,14 +560,18 @@ final class ProcessMonitorService: ObservableObject {
     }
 
     private var cancellables = Set<AnyCancellable>()
+    private var timerCancellable: AnyCancellable?
+    private var debounceTask: Task<Void, Never>?
     private var watchedBundleIDs: [String: String] = [:]
     private var previousCPUSamples: [pid_t: CPUSample] = [:]
     private var latestContributors: [ThermalContributor] = []
     private var smoothedCPUUsage: [String: Double] = [:]
     private var heavyProcessIDs = Set<Int32>()
     private var samplingTask: Task<Void, Never>?
+    private var currentInterval: TimeInterval = 15.0
 
     static let defaultHeavyBundleIDs: [String: String] = [
+        // Video & 3D Rendering
         "com.apple.FinalCut":                    "Final Cut Pro",
         "com.adobe.PremierePro":                 "Premiere Pro",
         "com.adobe.AfterEffects":                "After Effects",
@@ -483,6 +583,10 @@ final class ProcessMonitorService: ObservableObject {
         "com.autodesk.maya":                     "Maya",
         "com.foundry.Modo":                      "Modo",
         "com.chaos.vray":                        "V-Ray",
+        "com.obsproject.obs-studio":             "OBS Studio",
+        "fr.handbrake.HandBrake":                "HandBrake",
+
+        // Game Engines & Dev Tools
         "com.apple.dt.Xcode":                    "Xcode",
         "com.microsoft.VSCode":                  "Visual Studio Code",
         "com.jetbrains.intellij":                "IntelliJ IDEA",
@@ -491,37 +595,82 @@ final class ProcessMonitorService: ObservableObject {
         "com.jetbrains.PyCharm":                 "PyCharm",
         "com.jetbrains.WebStorm":                "WebStorm",
         "com.jetbrains.DataSpell":               "DataSpell",
+        "com.google.android.studio":             "Android Studio",
         "com.apple.Playgrounds":                 "Swift Playgrounds",
+        "com.epicgames.UnrealEditor":            "Unreal Engine",
+        "com.unity3d.UnityEditor5.x":            "Unity Editor",
+        "org.godotengine.godot":                 "Godot Engine",
+
+        // AI / Local LLMs & Diffusion
         "com.lmstudio.app":                      "LM Studio",
         "org.ollama.Ollama":                     "Ollama",
         "com.jan.app":                           "Jan",
         "ai.gpt4all.gpt4all":                    "GPT4All",
         "com.stability.diffusion":               "DiffusionBee",
+
+        // Gaming Platforms & Game Launchers
         "com.valvesoftware.steam":               "Steam",
-        "com.epicgames.EpicGamesLauncher":       "Epic Games Launcher",
+        "com.epicgames.EpicGamesLauncher":       "Epic Games",
+        "com.heroicgameslauncher.hgl":           "Heroic Games Launcher",
+        "com.gog.galaxy":                        "GOG Galaxy",
+        "com.ea.mac.eaapp":                      "EA App",
+        "com.ea.Origin":                         "Origin",
+        "net.battle.net":                        "Battle.net",
+        "com.riotgames.RiotClient":              "Riot Client",
+        "com.roblox.RobloxPlayer":               "Roblox",
+        "com.mojang.minecraftlauncher":          "Minecraft Launcher",
+
+        // Windows Game Translation & Compatibility Layers
+        "com.codeweavers.CrossOver":             "CrossOver",
+        "com.codeweavers.CrossOver.wineloader":  "CrossOver Wineloader",
+        "com.isaacmarovitz.Whisky":              "Whisky",
         "com.PortingKit.app":                    "Porting Kit",
+        "org.winehq.wine":                       "Wine",
+
+        // Gaming Emulators
+        "org.ryujinx.Ryujinx":                   "Ryujinx",
+        "net.rpcs3.rpcs3":                       "RPCS3",
+        "org.dolphin-emu.dolphin":               "Dolphin",
+        "net.pcsx2.pcsx2":                       "PCSX2",
+        "org.libretro.RetroArch":                "RetroArch",
         "org.ppsspp.ppsspp":                     "PPSSPP",
+        "org.duckstation.DuckStation":           "DuckStation",
+        "xyz.aethersx2.mac":                     "AetherSX2",
+        "info.cemu.Cemu":                        "Cemu",
+        "org.citra-emu.citra":                   "Citra",
+        "org.yuzu_emu.yuzu":                     "Yuzu",
+        "org.suyu_emu.suyu":                     "Suyu",
+
+        // Creative Design & Vector
         "com.adobe.Photoshop":                   "Photoshop",
         "com.adobe.Lightroom":                   "Lightroom Classic",
         "com.adobe.Illustrator":                 "Illustrator",
         "com.adobe.InDesign":                    "InDesign",
         "com.figma.Desktop":                     "Figma",
         "com.sketch.app":                        "Sketch",
+
+        // Virtual Machines & Containers
         "com.docker.docker":                     "Docker Desktop",
         "com.utmapp.UTM":                        "UTM",
         "com.parallels.desktop.console":         "Parallels Desktop",
         "com.vmware.fusion":                     "VMware Fusion",
+
+        // Pro Audio DAWs
         "com.apple.logic10":                     "Logic Pro",
         "com.ableton.live":                      "Ableton Live",
+        "com.image-line.flstudio":               "FL Studio",
         "com.steinberg.nuendo12":                "Nuendo",
         "com.rogueamoeba.soundsource":            "SoundSource",
+
+        // Data Science & Numeric
         "org.jupyter.jupyterlab":                "JupyterLab",
         "com.rstudio.RStudio":                   "RStudio",
         "com.mathworks.matlab":                  "MATLAB",
     ]
 
-    init(automaticallyStarts: Bool = true) {
+    init(automaticallyStarts: Bool = true, initialBatteryPowered: Bool = false) {
         self.isEnabled = UserDefaults.standard.object(forKey: "appAwareEnabled") as? Bool ?? true
+        self.isBatteryPowered = initialBatteryPowered
         var apps = Self.defaultHeavyBundleIDs
         if let data = UserDefaults.standard.data(forKey: "customWatchedApps"),
            let savedCustom = try? JSONDecoder().decode([String: String].self, from: data) {
@@ -539,22 +688,53 @@ final class ProcessMonitorService: ObservableObject {
         let center = NSWorkspace.shared.notificationCenter
         center.publisher(for: NSWorkspace.didLaunchApplicationNotification)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.sampleProcessUsage() }
+            .sink { [weak self] _ in self?.scheduleDebouncedSample() }
             .store(in: &cancellables)
 
         center.publisher(for: NSWorkspace.didTerminateApplicationNotification)
             .receive(on: RunLoop.main)
-            .sink { [weak self] _ in self?.sampleProcessUsage() }
+            .sink { [weak self] _ in self?.scheduleDebouncedSample() }
             .store(in: &cancellables)
 
-        Timer.publish(every: 5, on: .main, in: .common)
-            .autoconnect()
-            .sink { [weak self] _ in self?.sampleProcessUsage() }
-            .store(in: &cancellables)
+        updateMonitoringSchedule()
+    }
+
+    private func updateMonitoringSchedule() {
+        guard isEnabled, !isSuspended else {
+            timerCancellable?.cancel()
+            timerCancellable = nil
+            return
+        }
+
+        let desiredInterval = ProcessMonitoringPolicy.interval(
+            isPresentationActive: isPresentationActive,
+            isBatteryPowered: isBatteryPowered
+        )
+
+        if timerCancellable == nil || currentInterval != desiredInterval {
+            currentInterval = desiredInterval
+            timerCancellable?.cancel()
+            timerCancellable = Timer.publish(every: desiredInterval, on: .main, in: .common)
+                .autoconnect()
+                .sink { [weak self] _ in self?.sampleProcessUsage() }
+        }
+    }
+
+    private func scheduleDebouncedSample() {
+        debounceTask?.cancel()
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(2.0))
+            guard !Task.isCancelled else { return }
+            self?.sampleProcessUsage()
+        }
     }
 
     func stopMonitoring() {
         cancellables.removeAll()
+        timerCancellable?.cancel()
+        timerCancellable = nil
+        debounceTask?.cancel()
+        debounceTask = nil
         samplingTask?.cancel()
         samplingTask = nil
         previousCPUSamples.removeAll()
@@ -563,7 +743,7 @@ final class ProcessMonitorService: ObservableObject {
     }
 
     private func sampleProcessUsage() {
-        guard samplingTask == nil else { return }
+        guard !isSuspended, samplingTask == nil else { return }
         let now = Date()
         let ownPID = ProcessInfo.processInfo.processIdentifier
         let running = NSWorkspace.shared.runningApplications.compactMap { app -> AppProcessDescriptor? in
@@ -579,6 +759,7 @@ final class ProcessMonitorService: ObservableObject {
         let previousSamples = previousCPUSamples
         let previousSmoothedUsage = smoothedCPUUsage
         let watchedApps = watchedBundleIDs
+        let presentationActive = isPresentationActive
 
         samplingTask = Task { @MainActor [weak self] in
             let result = await Task.detached(priority: .utility) {
@@ -587,7 +768,8 @@ final class ProcessMonitorService: ObservableObject {
                     now: now,
                     previousSamples: previousSamples,
                     previousSmoothedUsage: previousSmoothedUsage,
-                    watchedApps: watchedApps
+                    watchedApps: watchedApps,
+                    isPresentationActive: presentationActive
                 )
             }.value
             guard !Task.isCancelled, let self else { return }
@@ -601,10 +783,10 @@ final class ProcessMonitorService: ObservableObject {
         now: Date,
         previousSamples: [pid_t: CPUSample],
         previousSmoothedUsage: [String: Double],
-        watchedApps: [String: String]
+        watchedApps: [String: String],
+        isPresentationActive: Bool
     ) -> ProcessSampleResult {
-        let maximumTotalProcesses = 2_048
-        let maximumProcessesPerApp = 256
+        let maximumTotalProcesses = 512
         var nextSamples: [pid_t: CPUSample] = [:]
         var nextSmoothedCPUUsage: [String: Double] = [:]
         var assignedPIDs = Set<pid_t>()
@@ -613,23 +795,59 @@ final class ProcessMonitorService: ObservableObject {
         for app in applications {
             guard assignedPIDs.count < maximumTotalProcesses,
                   !assignedPIDs.contains(app.processID) else { continue }
-            let remainingBudget = maximumTotalProcesses - assignedPIDs.count
-            let processTree = processTree(
-                rootPID: app.processID,
-                maximumCount: min(maximumProcessesPerApp, remainingBudget)
-            )
-            var cpuFraction = 0.0
 
-            for pid in processTree where assignedPIDs.insert(pid).inserted {
-                guard let currentTotal = cumulativeCPUTimeTicks(for: pid) else { continue }
-                if let previous = previousSamples[pid] {
-                    cpuFraction += ProcessCPUUsagePolicy.fraction(
-                        previousTicks: previous.totalTicks,
-                        currentTicks: currentTotal,
-                        elapsed: now.timeIntervalSince(previous.timestamp)
-                    )
+            let isWatched = app.bundleID.map { watchedApps[$0] != nil } ?? false
+            let remainingBudget = maximumTotalProcesses - assignedPIDs.count
+
+            // Measure root process CPU usage first
+            var rootFraction = 0.0
+            if assignedPIDs.insert(app.processID).inserted {
+                if let ticks = cumulativeCPUTimeTicks(for: app.processID) {
+                    nextSamples[app.processID] = CPUSample(totalTicks: ticks, timestamp: now)
+                    if let previous = previousSamples[app.processID] {
+                        rootFraction = ProcessCPUUsagePolicy.fraction(
+                            previousTicks: previous.totalTicks,
+                            currentTicks: ticks,
+                            elapsed: now.timeIntervalSince(previous.timestamp)
+                        )
+                    }
                 }
-                nextSamples[pid] = CPUSample(totalTicks: currentTotal, timestamp: now)
+            }
+
+            var cpuFraction = rootFraction
+
+            // Translation layers often keep a quiet bundle root while a Wine
+            // child performs the actual rendering work. Always inspect those
+            // trees so a hidden Wineloader cannot disappear from monitoring.
+            let shouldInspectChildren = ProcessTreeInspectionPolicy.shouldInspectChildren(
+                isWatched: isWatched,
+                isPresentationActive: isPresentationActive,
+                rootCPUFraction: rootFraction,
+                bundleID: app.bundleID,
+                localizedName: app.localizedName
+            )
+            if shouldInspectChildren && remainingBudget > 1 {
+                let maxAppChildren = ProcessTreeInspectionPolicy.maximumChildCount(
+                    isWatched: isWatched,
+                    bundleID: app.bundleID,
+                    localizedName: app.localizedName
+                )
+                let processTree = processTree(
+                    rootPID: app.processID,
+                    maximumCount: min(maxAppChildren, remainingBudget)
+                )
+
+                for pid in processTree where pid != app.processID && assignedPIDs.insert(pid).inserted {
+                    guard let currentTotal = cumulativeCPUTimeTicks(for: pid) else { continue }
+                    if let previous = previousSamples[pid] {
+                        cpuFraction += ProcessCPUUsagePolicy.fraction(
+                            previousTicks: previous.totalTicks,
+                            currentTicks: currentTotal,
+                            elapsed: now.timeIntervalSince(previous.timestamp)
+                        )
+                    }
+                    nextSamples[pid] = CPUSample(totalTicks: currentTotal, timestamp: now)
+                }
             }
 
             let smoothingKey = app.bundleID ?? "pid:\(app.processID)"
@@ -705,6 +923,29 @@ final class ProcessMonitorService: ObservableObject {
         }
         if detectedProcessName != updatedDetectedName {
             detectedProcessName = updatedDetectedName
+        }
+
+        // Detectar procesos de juegos / emuladores
+        let gamingContributors = contributors.filter {
+            ProcessTreeInspectionPolicy.isGamingOrEmulator(bundleID: $0.bundleID, localizedName: $0.name)
+        }
+        let updatedIsGaming = !gamingContributors.isEmpty
+        let updatedGameName = gamingContributors.first?.name
+        if isGamingProcessActive != updatedIsGaming {
+            isGamingProcessActive = updatedIsGaming
+        }
+        if detectedGameName != updatedGameName {
+            detectedGameName = updatedGameName
+        }
+
+        // Detectar compiladores de shaders / render workers (ej. MTLCompilerService > 30% CPU)
+        let shaderContributors = contributors.filter {
+            ProcessTreeInspectionPolicy.isShaderCompilerOrRenderWorker(bundleID: $0.bundleID, localizedName: $0.name) &&
+            $0.cpuFraction >= 0.30
+        }
+        let updatedIsShader = !shaderContributors.isEmpty
+        if isShaderCompilerActive != updatedIsShader {
+            isShaderCompilerActive = updatedIsShader
         }
 
         if heavyProcessDetected && !wasDetected {
@@ -830,6 +1071,10 @@ struct SystemCompatibilityReport: Codable, Sendable {
     let isSupportedArchitecture: Bool
     let status: String
 
+    static func supports(osMajorVersion: Int) -> Bool {
+        osMajorVersion == 27
+    }
+
     static func current() -> SystemCompatibilityReport {
         let process = ProcessInfo.processInfo
         let version = process.operatingSystemVersion
@@ -837,7 +1082,7 @@ struct SystemCompatibilityReport: Codable, Sendable {
         let brand = SystemHardware.sysctlString("machdep.cpu.brand_string") ?? "Apple Silicon"
         let generation = AppleSiliconGeneration.detect(from: brand)
         let architectureSupported = SystemHardware.isArm64 && generation != .unknown
-        let osSupported = (26...27).contains(version.majorVersion)
+        let osSupported = supports(osMajorVersion: version.majorVersion)
         let status: String
         if osSupported && architectureSupported {
             status = "Compatible: macOS \(version.majorVersion) · \(generation.rawValue)"
@@ -846,7 +1091,7 @@ struct SystemCompatibilityReport: Codable, Sendable {
         } else if generation == .unknown {
             status = "Hardware nuevo: diagnóstico recomendado antes del control"
         } else {
-            status = "macOS fuera de la matriz validada 26–27"
+            status = "Se requiere macOS 27 Golden Gate"
         }
 
         return SystemCompatibilityReport(

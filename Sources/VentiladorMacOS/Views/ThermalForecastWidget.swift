@@ -5,6 +5,7 @@ import Charts
 
 struct ThermalForecastWidget: View {
     @ObservedObject var forecast: ThermalForecastService
+    @ObservedObject private var language = LanguageManager.shared
     let currentTemp: Double
     let history: [(date: Date, temperature: Double)]
 
@@ -15,7 +16,7 @@ struct ThermalForecastWidget: View {
                 Image(systemName: trendIcon)
                     .foregroundStyle(trendColor)
                     .font(.caption.bold())
-                Text("Pronóstico térmico")
+                Text("Pronóstico del punto más caliente".localized)
                     .font(.caption.bold())
                     .foregroundStyle(.secondary)
                 Spacer()
@@ -84,22 +85,22 @@ struct ThermalForecastWidget: View {
             HStack(spacing: 10) {
                 if let t30 = forecast.temp30s {
                     forecastBadge(
-                        label: "en 30s",
+                        label: "en 30 s".localized,
                         value: "\(Int(t30))°C",
                         color: t30 > 80 ? .red : t30 > 65 ? .orange : .green
                     )
                 }
                 if let t60 = forecast.temp60s {
                     forecastBadge(
-                        label: "en 60s",
+                        label: "en 60 s".localized,
                         value: "\(Int(t60))°C",
                         color: t60 > 80 ? .red : t60 > 65 ? .orange : .green
                     )
                 }
                 if let secs = forecast.secondsToWarning {
                     forecastBadge(
-                        label: "hasta 75°C",
-                        value: secs < 120 ? "\(Int(secs))s" : ">2min",
+                        label: "hasta 75 °C".localized,
+                        value: secs < 120 ? "\(Int(secs)) s" : ">2 min",
                         color: secs < 30 ? .red : secs < 60 ? .orange : .yellow
                     )
                 }
@@ -118,7 +119,7 @@ struct ThermalForecastWidget: View {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.red).font(.caption)
-                    Text("Temperatura de estrés inminente — fans acelerando")
+                    Text("Temperatura de estrés inminente — ventiladores acelerando".localized)
                         .font(.caption).foregroundStyle(.red)
                 }
                 .padding(.horizontal, 8).padding(.vertical, 4)

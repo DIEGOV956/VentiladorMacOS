@@ -3,6 +3,26 @@
 
 import SwiftUI
 
+private enum SettingsPage: String, CaseIterable, Identifiable {
+    case general = "General"
+    case intelligent = "Inteligente"
+    case control = "Control"
+    case diagnostics = "Diagnóstico"
+    case about = "Acerca de"
+
+    var id: Self { self }
+
+    var icon: String {
+        switch self {
+        case .general: "gearshape"
+        case .intelligent: "brain.head.profile"
+        case .control: "fan"
+        case .diagnostics: "stethoscope"
+        case .about: "info.circle"
+        }
+    }
+}
+
 struct SettingsView: View {
     @EnvironmentObject var monitor: FanMonitorService
     @ObservedObject private var langManager = LanguageManager.shared
@@ -17,13 +37,48 @@ struct SettingsView: View {
     @State private var showRemoveHelperConfirmation = false
     @State private var showProfileEditor = false
     @State private var showCreateProfileSheet = false
+    @State private var selectedPage: SettingsPage = .general
 
     private var appVersion: String {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "Desarrollo"
     }
 
+    private var appBuildNumber: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "local"
+    }
+
+    private var appBuildDate: String {
+        guard let rawDate = Bundle.main.object(forInfoDictionaryKey: "VentiladorBuildDateISO") as? String else {
+            return "No disponible".localized
+        }
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.calendar = Calendar(identifier: .gregorian)
+        parser.dateFormat = "yyyy-MM-dd"
+
+        guard let date = parser.date(from: rawDate) else { return rawDate }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: langManager.currentLanguage.localeIdentifier)
+        formatter.calendar = Calendar(identifier: .gregorian)
+        formatter.dateStyle = .long
+        formatter.timeStyle = .none
+        return formatter.string(from: date)
+    }
+
     var body: some View {
         Form {
+            Section {
+                Picker("Sección".localized, selection: $selectedPage) {
+                    ForEach(SettingsPage.allCases) { page in
+                        Label(page.rawValue.localized, systemImage: page.icon)
+                            .tag(page)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            if selectedPage == .general {
             Section {
                 Toggle("Iniciar al arrancar".localized, isOn: $launchAtLogin)
                 LabeledContent("Seguridad al salir".localized) {
@@ -47,7 +102,9 @@ struct SettingsView: View {
                 Label("General".localized, systemImage: "gearshape.fill")
                     .symbolRenderingMode(.hierarchical)
             }
+            }
 
+            if selectedPage == .intelligent {
             Section {
                 Toggle("Detección de Apps Pesadas (App-Aware)".localized, isOn: Binding(
                     get: { monitor.processMonitor.isEnabled },
@@ -61,14 +118,13 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                             .font(.caption)
                     } else {
-                        let appNames = apps.prefix(4).map(\.name).joined(separator: ", ")
                         VStack(alignment: .leading, spacing: 3) {
-                            Text("%d apps vigiladas".localized(apps.count))
+                            Text("%d apps, juegos y emuladores vigilados".localized(apps.count))
                                 .foregroundStyle(.secondary)
                                 .font(.caption.weight(.medium))
-                            Text("Incluye: %@".localized(appNames))
+                            Text("Incluye: CrossOver, Whisky, Ryujinx, RPCS3, Dolphin, Steam, Blender, Final Cut...".localized)
                                 .foregroundStyle(.tertiary)
-                                .font(.caption)
+                                .font(.caption2)
                         }
                         if !monitor.processMonitor.allActiveBundleIDs.isEmpty {
                             let activeNames = monitor.processMonitor.allActiveBundleIDs.compactMap {
@@ -89,12 +145,10 @@ struct SettingsView: View {
                     set: { monitor.powerState.isOptimizeForBatteryEnabled = $0 }
                 ))
                 if monitor.powerState.isOptimizeForBatteryEnabled {
-                    Text("Prioriza el silencio y la autonomía reduciendo la agresividad de los ventiladores.".localized)
+                    Text("Modula las RPM en batería para ahorrar energía evitando picos innecesarios, manteniendo enfriamiento de emergencia (>85 °C).".localized)
                         .foregroundStyle(.secondary)
                         .font(.caption)
                 }
-
-
 
                 Button("Ver cómo aprende el motor inteligente".localized) {
                     showLearningInsights = true
@@ -105,7 +159,9 @@ struct SettingsView: View {
             } header: {
                 Text("Funciones Inteligentes".localized)
             }
+            }
 
+            if selectedPage == .intelligent {
             Section {
                 Picker("Perfil activo".localized, selection: Binding(
                     get: { monitor.profileStore.selectedProfileID },
@@ -139,8 +195,28 @@ struct SettingsView: View {
                     showProfileEditor = true
                 }
 
-                LabeledContent("Silencio".localized, value: "Más frío".localized)
-                Slider(value: $monitor.coolingPreference, in: 0...1)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Preferencia del motor inteligente".localized)
+                        .font(.subheadline.weight(.medium))
+
+                    HStack {
+                        Label("Silencioso".localized, systemImage: "speaker.wave.1.fill")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Label("Máximo frío".localized, systemImage: "snowflake")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Slider(value: $monitor.coolingPreference, in: 0...1)
+                        .tint(.cyan)
+
+                    Text("Ajusta si el algoritmo inteligente prioriza el confort acústico o la anticipación térmica preventiva.".localized)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
 
                 if let decision = monitor.activeDecision {
                     VStack(alignment: .leading, spacing: 4) {
@@ -165,7 +241,9 @@ struct SettingsView: View {
             } header: {
                 Text("Control Pro y Predictive Cooling".localized)
             }
+            }
 
+            if selectedPage == .general {
             Section {
                 Toggle("Mostrar temperatura".localized, isOn: $showMenuBarTemp)
                 Toggle("Mostrar RPM".localized, isOn: $showMenuBarFanSpeed)
@@ -179,7 +257,9 @@ struct SettingsView: View {
             } header: {
                 Text("Barra de Menú".localized)
             }
+            }
 
+            if selectedPage == .control {
             Section {
                 Slider(value: $pollingInterval, in: 1...10, step: 0.5) {
                     Text("Intervalo de Lectura".localized)
@@ -190,7 +270,9 @@ struct SettingsView: View {
             } header: {
                 Text("Monitoreo SMC".localized)
             }
+            }
 
+            if selectedPage == .control {
             Section {
                 LabeledContent("Estado".localized) {
                     Label(
@@ -237,11 +319,15 @@ struct SettingsView: View {
             } header: {
                 Text("Control de Ventiladores".localized)
             }
+            }
 
+            if selectedPage == .diagnostics {
             Section {
                 LabeledContent("Compatibilidad".localized) {
                     Label(
-                        monitor.compatibility.status.localized,
+                        (monitor.compatibility.isSupportedOS && monitor.compatibility.isSupportedArchitecture
+                            ? "Compatible"
+                            : "Compatibilidad limitada").localized,
                         systemImage: monitor.compatibility.isSupportedOS && monitor.compatibility.isSupportedArchitecture
                             ? "checkmark.seal.fill"
                             : "exclamationmark.triangle.fill"
@@ -256,6 +342,33 @@ struct SettingsView: View {
                 LabeledContent("Chip".localized, value: monitor.compatibility.chipGeneration.rawValue)
                 LabeledContent("Sistema".localized, value: monitor.compatibility.osVersion)
 
+                Divider()
+
+                LabeledContent("Aprendizaje local".localized) {
+                    Label(
+                        monitor.learningEngine.persistenceIssue == nil ? "Protegido".localized : "Revisar".localized,
+                        systemImage: monitor.learningEngine.persistenceIssue == nil
+                            ? "checkmark.shield.fill"
+                            : "exclamationmark.triangle.fill"
+                    )
+                    .foregroundStyle(monitor.learningEngine.persistenceIssue == nil ? .green : .orange)
+                }
+                if let savedAt = monitor.learningEngine.lastSavedAt {
+                    LabeledContent(
+                        "Último guardado".localized,
+                        value: savedAt.formatted(date: .abbreviated, time: .shortened)
+                    )
+                }
+                LabeledContent("Copia de seguridad".localized) {
+                    Text(monitor.learningEngine.hasLearningBackup ? "Disponible".localized : "Pendiente".localized)
+                        .foregroundStyle(.secondary)
+                }
+                if let issue = monitor.learningEngine.persistenceIssue {
+                    Text(issue.localized)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+
                 Button("Generar paquete de soporte".localized) {
                     monitor.generateSupportPackage()
                 }
@@ -267,7 +380,9 @@ struct SettingsView: View {
             } header: {
                 Text("Compatibilidad y diagnóstico".localized)
             }
+            }
 
+            if selectedPage == .about {
             Section {
                 HStack(spacing: 12) {
                     Image(systemName: "fan.fill")
@@ -280,7 +395,10 @@ struct SettingsView: View {
                         Text("Versión %@ • Apple Silicon Native".localized(appVersion))
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
-                        Text("Creada por Diego Verdezoto · Team STAT")
+                        Text("Compilada el %@ · build %@".localized(appBuildDate, appBuildNumber))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Text("Creada por Diego Verdezoto · Team STAT".localized)
                             .font(.caption)
                             .foregroundStyle(.tertiary)
                     }
@@ -295,6 +413,7 @@ struct SettingsView: View {
                 SignedUpdateSettings(service: monitor.updateService)
             } header: {
                 Text("Acerca de".localized)
+            }
             }
         }
         .formStyle(.grouped)

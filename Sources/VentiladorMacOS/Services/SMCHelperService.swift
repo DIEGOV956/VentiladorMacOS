@@ -191,11 +191,18 @@ private actor FanControlXPCClient {
 final class SMCHelperService {
     private static let client = FanControlXPCClient()
     private static let previousAuthorizationKey = "privilegedControlPreviouslyAuthorized"
+    private static let legacyDaemonDescriptors: [(plistName: String, migrationKey: String)] = [
+        ("com.diogo.VentiladorMacOS.helper.plist", "legacyDiogoHelperMigrationCompleted"),
+        ("com.diegoverdezoto.VentiladorMacOS.helper.plist", "legacyDiegoHelperMigrationCompleted")
+    ]
 
     private static var daemonService: SMAppService {
         SMAppService.daemon(plistName: FanControlXPC.daemonPlistName)
     }
 
+    /// v3.1 and earlier used a different launchd label. The migration-only
+    /// manifest lets ServiceManagement unregister that obsolete privileged
+    /// item without shell commands, credentials, or direct launchd file access.
     static var isInstalled: Bool {
         daemonService.status == .enabled
     }
@@ -220,6 +227,8 @@ final class SMCHelperService {
 
     static func installHelper(openSystemSettingsIfNeeded: Bool = true) async -> Bool {
         do {
+            await migrateLegacyDaemonIfNeeded()
+
             // Preserve the user's existing consent before an app update
             // temporarily removes the launchd registration.
             if daemonService.status == .enabled {
@@ -324,6 +333,27 @@ final class SMCHelperService {
 
     nonisolated static func diagnostics() async -> Data? {
         await client.diagnostics()
+    }
+
+    private static func migrateLegacyDaemonIfNeeded() async {
+        for descriptor in legacyDaemonDescriptors {
+            guard !UserDefaults.standard.bool(forKey: descriptor.migrationKey) else { continue }
+            let service = SMAppService.daemon(plistName: descriptor.plistName)
+            let status = service.status
+            guard status != .notRegistered && status != .notFound else { continue }
+
+            do {
+                try await service.unregister()
+                UserDefaults.standard.set(true, forKey: descriptor.migrationKey)
+                AppLogger.helper.notice("Removed obsolete privileged helper registration")
+            } catch {
+                // Keep the migration pending so a later launch can retry after
+                // ServiceManagement finishes any concurrent login-item update.
+                AppLogger.helper.error(
+                    "Could not remove obsolete privileged helper registration: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
     }
 
     private static func waitForDaemonResponse(attempts: Int = 3) async -> Bool {

@@ -19,10 +19,15 @@ final class ThermalAlertService: ObservableObject {
     private let cooldown: TimeInterval = 10 * 60
     private let notificationCenterAvailable: Bool
 
-    init() {
-        notificationCenterAvailable = Bundle.main.bundleIdentifier != nil
-        isEnabled = UserDefaults.standard.object(forKey: "thermalAlertsEnabled") as? Bool ?? false
-        let saved = UserDefaults.standard.double(forKey: "thermalAlertThreshold")
+    init(previewMode: Bool = false) {
+        // Command-line previews and unit tests are not application bundles.
+        // More importantly, visual previews must never contact notification
+        // services or inherit a user's alert preferences.
+        notificationCenterAvailable = !previewMode && Bundle.main.bundleIdentifier != nil
+        isEnabled = previewMode
+            ? false
+            : (UserDefaults.standard.object(forKey: "thermalAlertsEnabled") as? Bool ?? false)
+        let saved = previewMode ? 0 : UserDefaults.standard.double(forKey: "thermalAlertThreshold")
         threshold = saved > 0 ? saved : 85
         if notificationCenterAvailable {
             refreshAuthorizationStatus()

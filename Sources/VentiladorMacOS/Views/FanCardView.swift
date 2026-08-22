@@ -1,5 +1,5 @@
 // FanCardView.swift
-// Original Control Deck card rebuilt with macOS 27 Liquid Glass.
+// Balanced Control Deck fan card with macOS 27 Liquid Glass aesthetics.
 
 import SwiftUI
 
@@ -7,8 +7,10 @@ struct FanCardView: View {
     let fan: Fan
     let canControl: Bool
     let isApplying: Bool
+    @ObservedObject var profileStore: CoolingProfileStore
     let onModeChanged: (FanMode) -> Void
     let onTargetRPMChanged: (Double) -> Void
+    var onProfileActivated: ((FanControlProfile) -> Void)? = nil
 
     @ObservedObject private var langManager = LanguageManager.shared
     @State private var sliderValue: Double = 0
@@ -33,38 +35,38 @@ struct FanCardView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 15) {
+        VStack(alignment: .leading, spacing: 9) {
             header
 
-            HStack(spacing: 18) {
+            HStack(spacing: 14) {
                 Gauge(value: normalizedSpeed, in: 0...1) {
                     Text("Velocidad".localized)
                 } currentValueLabel: {
-                    VStack(spacing: 0) {
+                    VStack(spacing: -1) {
                         if fan.isStopped && fan.mode == .auto {
                             Image(systemName: "pause.fill")
-                                .font(.title2.weight(.bold))
+                                .font(.caption.weight(.bold))
                             Text("DETENIDO".localized)
-                                .font(.system(size: 8, weight: .bold))
+                                .font(.system(size: 7.5, weight: .bold))
                                 .foregroundStyle(.secondary)
                         } else {
                             Text(fan.actualRPM, format: .number.precision(.fractionLength(0)))
-                                .font(.system(size: 25, weight: .bold, design: .rounded))
+                                .font(.system(size: 20, weight: .bold, design: .rounded))
                                 .monospacedDigit()
                                 .contentTransition(.numericText(value: fan.actualRPM))
                             Text("RPM")
-                                .font(.caption2.weight(.semibold))
+                                .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(.secondary)
                         }
                     }
                 }
                 .gaugeStyle(.accessoryCircularCapacity)
                 .tint(speedColor)
-                .frame(width: 112, height: 112)
+                .frame(width: 80, height: 80)
                 .accessibilityLabel("Velocidad actual".localized)
                 .accessibilityValue("\(fan.actualRPM.safeInt) \("revoluciones por minuto".localized)")
 
-                VStack(spacing: 10) {
+                VStack(spacing: 5) {
                     metricRow("Mínimo".localized, value: fan.minimumRPM)
                     metricRow("Actual".localized, value: fan.actualRPM, emphasized: true)
                     metricRow("Máximo".localized, value: fan.maximumRPM)
@@ -73,7 +75,7 @@ struct FanCardView: View {
             }
 
             Picker("Modo".localized, selection: Binding(
-                get: { fan.mode },
+                get: { fan.mode == .gamer ? .smart : fan.mode },
                 set: { newMode in
                     Task { @MainActor in onModeChanged(newMode) }
                 }
@@ -91,8 +93,8 @@ struct FanCardView: View {
                     .transition(.opacity.combined(with: .move(edge: .top)))
             }
         }
-        .padding(17)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .padding(12)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onAppear(perform: synchronizeSlider)
         .onChange(of: fan.targetRPM) { _, _ in synchronizeSlider() }
         .onChange(of: fan.actualRPM) { _, _ in
@@ -103,13 +105,13 @@ struct FanCardView: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Image(systemName: "fan.fill")
-                .font(.title3.weight(.semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(speedColor)
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(displayName)
                     .font(.headline)
                 Text(statusDescription)
@@ -120,7 +122,7 @@ struct FanCardView: View {
             Spacer()
 
             if isApplying {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     ProgressView()
                         .controlSize(.mini)
                     Text("Aplicando".localized)
@@ -137,7 +139,7 @@ struct FanCardView: View {
     }
 
     private var manualControls: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
                 Text("Velocidad deseada".localized)
                     .font(.subheadline)
@@ -151,7 +153,7 @@ struct FanCardView: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 10) {
+            HStack(spacing: 8) {
                 Slider(
                     value: $sliderValue,
                     in: fanRange,
@@ -162,14 +164,51 @@ struct FanCardView: View {
                 )
                 .tint(.orange)
 
-                Button("Máximo".localized, systemImage: "wind") {
+                Button("50 %") {
+                    let half = fan.minimumRPM + (fan.maximumRPM - fan.minimumRPM) * 0.5
+                    sliderValue = half
+                    onTargetRPMChanged(half)
+                }
+                .buttonStyle(.glass)
+                .controlSize(.small)
+
+                Button("Máx".localized, systemImage: "wind") {
                     sliderValue = fan.maximumRPM
                     onTargetRPMChanged(fan.maximumRPM)
                 }
                 .buttonStyle(.glassProminent)
                 .tint(.red)
+                .controlSize(.small)
             }
             .disabled(!canControl || isApplying)
+
+            if !profileStore.fixedSpeedProfiles.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(profileStore.fixedSpeedProfiles) { profile in
+                        let isSelected = profileStore.selectedProfileID == profile.id
+                        Button {
+                            profileStore.selectedProfileID = profile.id
+                            onProfileActivated?(profile)
+                            if let rpm = profile.fixedSpeedRPM {
+                                sliderValue = Double(rpm)
+                                onTargetRPMChanged(Double(rpm))
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text(profile.name.localized)
+                                if let rpm = profile.fixedSpeedRPM {
+                                    Text("(\(rpm))")
+                                        .font(.system(size: 8.5))
+                                }
+                            }
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .frame(maxWidth: .infinity, minHeight: 24)
+                            .foregroundStyle(isSelected ? Color.orange : Color.secondary)
+                        }
+                        .buttonStyle(.glass(.regular.tint(isSelected ? Color.orange.opacity(0.2) : nil)))
+                    }
+                }
+            }
         }
     }
 
@@ -189,6 +228,7 @@ struct FanCardView: View {
         switch fan.mode {
         case .auto: return "arrow.triangle.2.circlepath"
         case .smart: return "sparkles"
+        case .gamer: return "gamecontroller"
         case .manual: return "slider.horizontal.3"
         }
     }
@@ -197,6 +237,7 @@ struct FanCardView: View {
         switch fan.mode {
         case .auto: return .blue
         case .smart: return .purple
+        case .gamer: return .pink
         case .manual: return .orange
         }
     }
@@ -212,20 +253,20 @@ struct FanCardView: View {
     private func metricRow(_ label: String, value: Double, emphasized: Bool = false) -> some View {
         HStack {
             Text(label)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
             Spacer()
             if (label == "Actual".localized || label == "Actual") && fan.isStopped && fan.mode == .auto {
                 Text("Detenido".localized)
-                    .fontWeight(.semibold)
+                    .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.secondary)
             } else {
                 Text(value, format: .number.precision(.fractionLength(0)))
-                    .fontWeight(emphasized ? .bold : .semibold)
+                    .font(.subheadline.weight(emphasized ? .bold : .semibold))
                     .monospacedDigit()
                     .foregroundStyle(emphasized ? speedColor : .primary)
             }
         }
-        .font(.subheadline)
     }
 
     private func synchronizeSlider() {

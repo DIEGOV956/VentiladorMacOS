@@ -177,6 +177,23 @@ struct FanControlProfile: Identifiable, Codable, Hashable, Sendable {
             minimumFraction: 0.10,
             maximumFraction: 1,
             isBuiltIn: true
+        ),
+        FanControlProfile(
+            name: "Gamer",
+            rules: [SensorFanRule(
+                name: "Sensor crítico",
+                source: .hottest,
+                curve: [
+                    .init(temperature: 35, fanFraction: 0.20),
+                    .init(temperature: 48, fanFraction: 0.45),
+                    .init(temperature: 60, fanFraction: 0.70),
+                    .init(temperature: 72, fanFraction: 0.88),
+                    .init(temperature: 82, fanFraction: 1.0)
+                ]
+            )],
+            minimumFraction: 0.20,
+            maximumFraction: 1,
+            isBuiltIn: true
         )
     ]
 }

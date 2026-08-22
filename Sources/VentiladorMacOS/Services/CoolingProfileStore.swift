@@ -40,6 +40,13 @@ final class CoolingProfileStore: ObservableObject {
             profiles = FanControlProfile.builtIns
         }
 
+        // Asegurar que todos los perfiles integrados (incluyendo Gamer) estén presentes
+        for builtIn in FanControlProfile.builtIns {
+            if !profiles.contains(where: { $0.name == builtIn.name }) {
+                profiles.append(builtIn)
+            }
+        }
+
         if let raw = UserDefaults.standard.string(forKey: "selectedFanProfileID"),
            let id = UUID(uuidString: raw),
            profiles.contains(where: { $0.id == id }) {

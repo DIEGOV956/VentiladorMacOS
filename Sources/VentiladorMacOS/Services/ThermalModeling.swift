@@ -277,7 +277,7 @@ struct LinearRegressionForecaster {
               (0...1).contains(minR2) else { return nil }
 
         let now = Date()
-        let cutoff = now.addingTimeInterval(-60)
+        let cutoff = now.addingTimeInterval(-90)
         let recent = history
             .filter {
                 $0.temperature.isFinite &&
@@ -295,14 +295,15 @@ struct LinearRegressionForecaster {
             temp: $0.temperature
         ) }
 
-        let (m, b, r2) = fit(points)
+        let (m, _, r2) = fit(points)
         guard m.isFinite, r2 >= minR2 else { return nil }
 
-        let futureT  = last.date.timeIntervalSince(t0) + secondsAhead
-        let predicted = m * futureT + b
+        // Anchor the forecast to the latest real sample. A regression-only
+        // intercept can lag behind a fast game/CrossOver temperature spike.
+        let predicted = last.temperature + m * secondsAhead
         guard predicted.isFinite else { return nil }
 
-        return (predicted, m, r2)
+        return (min(max(predicted, 5), 115), m, r2)
     }
 
     static func secondsToThreshold(
@@ -349,37 +350,60 @@ struct LinearRegressionForecaster {
 
 @MainActor
 final class ThermalForecastService: ObservableObject {
-    @Published private(set) var temp30s: Double? = nil
-    @Published private(set) var temp60s: Double? = nil
-    @Published private(set) var secondsToWarning: Double? = nil
-    @Published private(set) var secondsToThrottle: Double? = nil
-    @Published private(set) var slopePerMinute: Double = 0
-    @Published private(set) var trend: LinearRegressionForecaster.TrendStatus = .stable
-    @Published private(set) var r2: Double = 0
+    private(set) var temp30s: Double? = nil
+    private(set) var temp60s: Double? = nil
+    private(set) var secondsToWarning: Double? = nil
+    private(set) var secondsToThrottle: Double? = nil
+    private(set) var slopePerMinute: Double = 0
+    private(set) var trend: LinearRegressionForecaster.TrendStatus = .stable
+    private(set) var r2: Double = 0
 
     func update(history: [(date: Date, temperature: Double)]) {
-        trend = LinearRegressionForecaster.trend(history: history)
-
-        if let r = LinearRegressionForecaster.predict(
-            history: history, secondsAhead: 30
-        ) {
-            temp30s       = r.predictedTemp
-            slopePerMinute = r.slopePerSecond * 60
-            r2            = r.r2
-        } else {
-            temp30s = nil; slopePerMinute = 0; r2 = 0
-        }
-
-        temp60s = LinearRegressionForecaster.predict(
-            history: history, secondsAhead: 60
+        let nextTrend = LinearRegressionForecaster.trend(history: history)
+        let next30 = LinearRegressionForecaster.predict(
+            history: history,
+            secondsAhead: 30
+        )
+        let next60 = LinearRegressionForecaster.predict(
+            history: history,
+            secondsAhead: 60
         )?.predictedTemp
+        let nextWarning = LinearRegressionForecaster.secondsToThreshold(
+            history: history,
+            threshold: 75.0
+        )
+        let nextThrottle = LinearRegressionForecaster.secondsToThreshold(
+            history: history,
+            threshold: 92.0
+        )
 
-        secondsToWarning = LinearRegressionForecaster.secondsToThreshold(
-            history: history, threshold: 75.0
-        )
-        secondsToThrottle = LinearRegressionForecaster.secondsToThreshold(
-            history: history, threshold: 92.0
-        )
+        let nextSlope = (next30?.slopePerSecond ?? 0) * 60
+        let nextR2 = next30?.r2 ?? 0
+        guard nextTrend != trend ||
+                differs(temp30s, next30?.predictedTemp, tolerance: 0.2) ||
+                differs(temp60s, next60, tolerance: 0.2) ||
+                differs(secondsToWarning, nextWarning, tolerance: 1) ||
+                differs(secondsToThrottle, nextThrottle, tolerance: 1) ||
+                abs(slopePerMinute - nextSlope) >= 0.1 ||
+                abs(r2 - nextR2) >= 0.02 else { return }
+
+        // One UI invalidation per meaningful forecast change instead of seven.
+        objectWillChange.send()
+        trend = nextTrend
+        temp30s = next30?.predictedTemp
+        temp60s = next60
+        slopePerMinute = nextSlope
+        r2 = nextR2
+        secondsToWarning = nextWarning
+        secondsToThrottle = nextThrottle
+    }
+
+    private func differs(_ lhs: Double?, _ rhs: Double?, tolerance: Double) -> Bool {
+        switch (lhs, rhs) {
+        case let (left?, right?): abs(left - right) >= tolerance
+        case (nil, nil): false
+        default: true
+        }
     }
 
     var isThermalAlertImminent: Bool {
@@ -400,6 +424,19 @@ struct OnlineThermalRegressor: Codable, Sendable {
     private(set) var lastAbsoluteError = 0.0
 
     init() {}
+
+    /// Deterministic metrics used only by `--ui-preview`. Keeping this state
+    /// separate prevents screenshots and visual tests from exposing a user's
+    /// persisted learning history.
+    static func previewModel() -> Self {
+        var model = Self()
+        model.sampleCount = 18
+        model.meanSquaredError = 0.0036
+        model.meanAbsoluteError = 0.041
+        model.meanSignedError = 0.008
+        model.lastAbsoluteError = 0.032
+        return model
+    }
 
     private enum CodingKeys: String, CodingKey {
         case weights, sampleCount, meanSquaredError
