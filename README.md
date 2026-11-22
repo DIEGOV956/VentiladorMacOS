@@ -27,11 +27,17 @@ La versión 8.6.0 mejora el pronóstico térmico, el registro de subidas rápida
 
 Ventilador macOS es una utilidad nativa de barra de menús con un motor de Inteligencia térmica local (Red Neuronal MLP + Clasificador Autónomo de Cargas). Todo se procesa en el Mac. Puede funcionar únicamente como monitor o, con autorización explícita, controlar cada ventilador dentro de los límites físicos informados por el SMC. Su prioridad es conservar la capacidad de volver a **Automático**, el modo administrado por macOS.
 
+## Empezar
+
+1. Descarga el DMG y `SHA256SUMS.txt` de la misma publicación. [Descargar Ventilador macOS 8.6.0](https://github.com/DIEGOV956/VentiladorMacOS/releases/tag/v8.6.0)
+2. Instala y abre la app. Desde el icono en la barra de menús puedes abrir el panel y seguir el recorrido de bienvenida. [Guía de instalación](INSTALL.md)
+3. Explora **Sensores**, **Historial** y **Mapa físico** en Automático. Para usar Inteligente o Manual, autoriza el control en **Ajustes → Control**. [Guía de funciones](FUNCIONES.md)
+
 ## Capturas
 
 ### Ventilador macOS 8.6.0
 
-Capturas de la app en Apple Silicon. [Ver la publicación 8.6.0](https://github.com/DIEGOV956/VentiladorMacOS/releases/tag/v8.6.0).
+Las 25 capturas de la sesión muestran el panel, los ajustes y el recorrido de bienvenida en Apple Silicon. Abre los grupos para verlas en detalle. [Ver la publicación 8.6.0](https://github.com/DIEGOV956/VentiladorMacOS/releases/tag/v8.6.0).
 
 [![Panel de sensores de Ventilador macOS 8.6.0](Assets/Screenshots/v8.6.0-01-panel-sensores.png)](Assets/Screenshots/v8.6.0-01-panel-sensores.png)
 
@@ -65,6 +71,23 @@ Capturas de la app en Apple Silicon. [Ver la publicación 8.6.0](https://github.
 | [![Diagnóstico de compatibilidad y hardware](Assets/Screenshots/v8.6.0-10-compatibilidad.png)](Assets/Screenshots/v8.6.0-10-compatibilidad.png) | [![Versión 8.6.0 y build 860](Assets/Screenshots/v8.6.0-11-version-860.png)](Assets/Screenshots/v8.6.0-11-version-860.png) |
 | [![Barra de menús en modo Inteligente](Assets/Screenshots/v8.6.0-19-menu-inteligente.png)](Assets/Screenshots/v8.6.0-19-menu-inteligente.png) | [![Barra de menús en modo Manual](Assets/Screenshots/v8.6.0-22-menu-manual.png)](Assets/Screenshots/v8.6.0-22-menu-manual.png) |
 | [![Creación de una curva inteligente por sensor](Assets/Screenshots/v8.6.0-20-crear-curva-inteligente.png)](Assets/Screenshots/v8.6.0-20-crear-curva-inteligente.png) | [![Creación de un perfil de RPM fijas](Assets/Screenshots/v8.6.0-21-crear-perfil-rpm.png)](Assets/Screenshots/v8.6.0-21-crear-perfil-rpm.png) |
+| [![Configuración de temperatura, RPM y color en la barra de menús](Assets/Screenshots/v8.6.0-23-ajustes-barra-menu.png)](Assets/Screenshots/v8.6.0-23-ajustes-barra-menu.png) | [![Importación y exportación de perfiles aprendidos](Assets/Screenshots/v8.6.0-24-herramientas-aprendizaje.png)](Assets/Screenshots/v8.6.0-24-herramientas-aprendizaje.png) |
+| [![Detalle del sensor, los umbrales y el suavizado de la curva](Assets/Screenshots/v8.6.0-25-detalle-curva-sensor.png)](Assets/Screenshots/v8.6.0-25-detalle-curva-sensor.png) | |
+
+</details>
+
+<details>
+<summary>Vista previa del instalador y conceptos de diseño</summary>
+
+La primera imagen ilustra la instalación con el DMG. Las otras tres son conceptos de interfaz con datos de ejemplo.
+
+| Instalador | Concepto Bento |
+|---|---|
+| [![Vista previa del instalador de Ventilador macOS](Assets/Screenshots/vista-previa-instalador.png)](Assets/Screenshots/vista-previa-instalador.png) | [![Concepto de panel térmico Bento](Assets/Screenshots/concepto-panel-bento.png)](Assets/Screenshots/concepto-panel-bento.png) |
+
+| Concepto de mapa térmico | Concepto de panel con efecto vidrio |
+|---|---|
+| [![Concepto de mapa térmico](Assets/Screenshots/concepto-mapa-termico.png)](Assets/Screenshots/concepto-mapa-termico.png) | [![Concepto de panel con efecto vidrio](Assets/Screenshots/concepto-panel-vidrio.png)](Assets/Screenshots/concepto-panel-vidrio.png) |
 
 </details>
 
@@ -80,16 +103,20 @@ Consulta la matriz y el alcance exacto en [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Funciones principales
 
+La guía explica dónde encontrar cada opción y qué requiere para funcionar. [Ver todas las funciones](FUNCIONES.md)
+
 | Función | Qué aporta |
 |---|---|
-| Curva Hermite Spline | Interpolación S-Curve ($3u^2 - 2u^3$) para transiciones acústicas suaves anti-hunting y sugerencia asistida por IA de rangos térmicos. |
+| Curva por sensor | Configura dos umbrales con una sugerencia inicial basada en la temperatura y la alimentación. El suavizado opcional usa interpolación de Hermite. |
+| Perfiles de RPM fijas | Guarda una velocidad compartida que todos los ventiladores pueden aceptar. En Manual también puedes ajustar cada ventilador por separado. |
 | Perfiles de energía | Permiten elegir una curva para batería y otra para corriente mientras el control de la app está activo. No sacan al equipo de Automático. |
 | Diagnóstico y batería | Prueba acotada de respuesta RPM y salud de batería informada por macOS. No estima desgaste mecánico ni meses de vida útil. |
-| Barra de menús | Temperatura y RPM configurables, con acceso a los modos sin abrir el panel. El inicio automático permanece en la barra de menús. |
+| Barra de menús | Temperatura, RPM y color térmico configurables, con acceso a los modos y perfiles sin abrir el panel. |
+| Preferencias y bienvenida | Inicio al arrancar, idioma, acento, frecuencia de lectura y recorrido de cinco pasos con ejemplos. |
 | Reserva térmica | Estima el margen restante antes de una zona crítica; no representa batería ni uso de CPU. |
 | Punto más caliente | Conserva la máxima lectura válida y gobierna las protecciones para que una media no oculte un núcleo caliente. |
 | Temperatura compuesta | Resume el estado térmico general mediante categorías disponibles y ponderación dinámica. |
-| Sensores adaptativos | Muestra categorías con una lectura SMC real y explica explícitamente cuando el modelo no expone temperatura SSD. |
+| Explorador de sensores | Busca por nombre, clave u origen. Filtra por categoría y distingue las lecturas disponibles por hardware. |
 | Historial térmico | Permite elegir 1 h, 6 h, 24 h o 7 días; conserva picos, muestra RPM real/objetivo y eventos inteligentes, y permite exportar CSV. |
 | Pronóstico | Estima 30/60 segundos, tendencia, velocidad térmica, tiempo hacia estrés y confianza estadística. |
 | Mapa físico | Representa los componentes disponibles sin inventar sensores ausentes ni alterar la distribución principal. |
@@ -98,7 +125,9 @@ Consulta la matriz y el alcance exacto en [COMPATIBILITY.md](COMPATIBILITY.md).
 | Seguridad por sensor | Exige frescura independiente de CPU/GPU y excluye datos vencidos; ambiente o batería no pueden validar una decisión de control. |
 | Evaluación shadow | Compara en paralelo una política candidata sin escribirla al hardware y activa respaldo conservador ante error, oscilación o calor sostenido. |
 | Calibración del Mac | Ajusta preventivamente la respuesta a la familia del equipo, ambiente, historial y número real de ventiladores. |
-| Inteligencia térmica local | Evalúa la señal de sensores, calibra el equipo y compara ajustes en sombra antes de aplicar una respuesta acotada con arquitectura nativa Swift 6. |
+| Inteligencia térmica local | Aprende perfiles por aplicación y guarda el historial y el modelo de forma local. Permite importar, exportar y revisar el aprendizaje. |
+| Alertas y soporte | Umbral de aviso configurable, estado del helper, salud de la batería, exportación del historial y paquete de soporte revisable. |
+| Automatización | Acciones de Atajos, búsqueda de perfiles con Spotlight y controles de WidgetKit para Automático e Inteligente. |
 
 La app consulta un catálogo de claves SMC conocidas. No promete descubrir cada sensor físico posible: el firmware, el modelo y macOS determinan cuáles claves existen y si su lectura es fiable.
 
@@ -199,6 +228,7 @@ El repositorio no contiene certificados, claves privadas, credenciales ni inform
 
 Apple no documenta públicamente todas las interfaces SMC; sus claves pueden cambiar y el firmware conserva la autoridad final. Ante una lectura o respuesta anómala, vuelve a Automático y genera un paquete de soporte.
 
+- [Funciones](FUNCIONES.md)
 - [Compatibilidad](COMPATIBILITY.md)
 - [Instalación](INSTALL.md)
 - [Seguridad](SECURITY.md)
