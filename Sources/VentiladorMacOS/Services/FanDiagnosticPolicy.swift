@@ -9,6 +9,26 @@ enum FanDiagnosticPolicy {
     static let minimumSamples = 3
     static let maximumRecentSampleGap: TimeInterval = 2
 
+    enum Interruption: Error {
+        case controlUnavailable
+        case telemetryUnavailable
+        case thermalDemand
+        case automaticRecoveryUnconfirmed
+    }
+
+    struct AutomaticRecoveryStatus: Decodable {
+        let automaticRecoveryPending: Bool
+        let lastAutomaticRecoverySucceeded: Bool
+        let manualFanIndices: [Int]
+        let pendingFanIndices: [Int]
+        let powerTransitionSafetyActive: Bool
+
+        var isConfirmed: Bool {
+            !automaticRecoveryPending && lastAutomaticRecoverySucceeded && manualFanIndices.isEmpty
+                && pendingFanIndices.isEmpty && !powerTransitionSafetyActive
+        }
+    }
+
     struct Sample: Equatable, Sendable {
         let elapsed: TimeInterval
         let rpm: Double

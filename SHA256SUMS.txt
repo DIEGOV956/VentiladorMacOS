@@ -1,1 +1,1 @@
-10f19c5e0b7cba249ede091baebd8c3009684836d0c9e337ebdc8774447f9a70  VentiladorMacOS-8.6.0-AppleSilicon.dmg
+fc553af4e4aa97ea666f22fa6a50e88a18ac8c722eeccb57d2c2ac55c818a463  VentiladorMacOS-8.6.0-AppleSilicon.dmg

@@ -260,6 +260,7 @@ final class FanMonitorService: ObservableObject {
     private var lastAppliedPowerProfile: PowerProfileSelection?
     private var simulatedFanStateWriter: (@MainActor (Int, Bool, Double?) async -> Bool)?
     private var simulatedFanReset: (@MainActor () async -> Bool)?
+    private var simulatedFanDiagnostics: (@MainActor () async -> Data?)?
 
     private var usesImmediateControlPreview: Bool { previewMode && simulatedFanStateWriter == nil }
 
@@ -268,11 +269,13 @@ final class FanMonitorService: ObservableObject {
     @discardableResult
     func installSimulatedFanControl(
         applyState: @escaping @MainActor (Int, Bool, Double?) async -> Bool,
-        resetAll: @escaping @MainActor () async -> Bool
+        resetAll: @escaping @MainActor () async -> Bool,
+        diagnostics: (@MainActor () async -> Data?)? = nil
     ) -> Bool {
         guard previewMode, fanControlTasks.isEmpty, !isFanTestRunning else { return false }
         simulatedFanStateWriter = applyState
         simulatedFanReset = resetAll
+        simulatedFanDiagnostics = diagnostics
         return true
     }
 
@@ -365,11 +368,16 @@ final class FanMonitorService: ObservableObject {
     private static let historyBufferPruningThreshold = 60
 
     var canControlFans: Bool {
+        canControlFans(allowPendingAutomaticRecovery: false)
+    }
+
+    private func canControlFans(allowPendingAutomaticRecovery: Bool) -> Bool {
         guard isConnected, (reportedFanCount ?? 0) > 0,
               !connectionSetupInProgress, controlLifecycle.allowsActiveControl,
               !isPowerTransitionSafetyActive, !isRemovingHelper,
               !isSystemThermalHandoffInProgress, !isThermalTelemetryHandoffInProgress,
-              !isAutomaticRecoveryPending, !fans.isEmpty, !hasUnavailableFanLimits else { return false }
+              (allowPendingAutomaticRecovery || !isAutomaticRecoveryPending),
+              !fans.isEmpty, !hasUnavailableFanLimits else { return false }
         return previewMode || (
             hasAcceptedCurrentAgreement &&
             helperAvailable &&
@@ -3558,7 +3566,8 @@ final class FanMonitorService: ObservableObject {
             var observationInterrupted = false
             do {
                 try self.checkFanTestSession(generation)
-                guard await self.releaseFanTestControl() else { throw CancellationError() }
+                let released = await self.releaseFanTestControl()
+                try await self.confirmFanTestAutomaticControl(released, generation: generation)
                 for (index, fan) in testedFans.enumerated() {
                     try self.checkFanTestSession(generation)
                     let result = try await self.observeFanResponse(fan, index: index,
@@ -3572,6 +3581,7 @@ final class FanMonitorService: ObservableObject {
             } catch {
                 // Cancellation, sleep, stale temperatures, power transitions
                 // and lost authorization all end with the same hardware release.
+                AppLogger.monitor.notice("Fan response test interrupted: \(String(describing: error), privacy: .public)")
                 observationInterrupted = true
             }
             let interrupted = observationInterrupted || Task.isCancelled ||
@@ -3608,8 +3618,14 @@ final class FanMonitorService: ObservableObject {
         // can never clear the state or reset the fans of a newer test.
     }
 
-    private func checkFanTestSession(_ generation: UInt64) throws {
-        guard isCurrentControlOperation(generation) else { throw CancellationError() }
+    private func checkFanTestSession(
+        _ generation: UInt64,
+        allowPendingAutomaticRecovery: Bool = false
+    ) throws {
+        try Task.checkCancellation()
+        guard controlLifecycle.acceptsCompletion(from: generation),
+              canControlFans(allowPendingAutomaticRecovery: allowPendingAutomaticRecovery)
+        else { throw FanDiagnosticPolicy.Interruption.controlUnavailable }
     }
 
     private func checkFanTestThermalDemand(_ fan: Fan, target: Double) throws {
@@ -3618,10 +3634,11 @@ final class FanMonitorService: ObservableObject {
         // into permission to hold a diagnostic target.
         guard let temperature = [compositeTemperature, maxTemperature].filter({
             $0.isFinite && ThermalSignalPolicy.validTemperatureRange.contains($0)
-        }).max(), !FanDiagnosticPolicy.shouldAbortForThermalDemand(
+        }).max() else { throw FanDiagnosticPolicy.Interruption.telemetryUnavailable }
+        guard !FanDiagnosticPolicy.shouldAbortForThermalDemand(
             targetRPM: target, controlTemperature: temperature,
             minimumRPM: fan.minimumRPM, maximumRPM: fan.maximumRPM
-        ) else { throw CancellationError() }
+        ) else { throw FanDiagnosticPolicy.Interruption.thermalDemand }
     }
 
     private func prepareAutomaticStateForFanTest() {
@@ -3639,12 +3656,47 @@ final class FanMonitorService: ObservableObject {
     /// This recovery intentionally runs even when the observation was cancelled.
     private func releaseFanTestControl() async -> Bool {
         let released = await releaseHardwareFanControl()
+        updateFanTestReleaseState(released: released)
+        return released
+    }
+
+    private func updateFanTestReleaseState(released: Bool) {
         isAutomaticRecoveryPending = !released
         if !released { controlErrorMessage = Self.automaticRecoveryPendingMessage }
         else if controlErrorMessage == Self.automaticRecoveryPendingMessage {
             controlErrorMessage = nil
         }
-        return released
+    }
+
+    private func confirmFanTestAutomaticControl(_ released: Bool, generation: UInt64) async throws {
+        if !released {
+            guard !previewMode || simulatedFanDiagnostics != nil else {
+                throw FanDiagnosticPolicy.Interruption.automaticRecoveryUnconfirmed
+            }
+            updateFanTestReleaseState(released: false)
+            fanTestStatusMessage = Self.automaticRecoveryPendingMessage.localized
+            // The helper already retries pending recovery every two seconds.
+            // Diagnostics verify that handoff without sending another write.
+            let clock = ContinuousClock()
+            let deadline = clock.now.advanced(by: .seconds(previewMode ? 0.25 : 4))
+            while clock.now < deadline {
+                try checkFanTestSession(generation, allowPendingAutomaticRecovery: true)
+                try await Task.sleep(for: .milliseconds(previewMode ? 20 : 250))
+                try checkFanTestSession(generation, allowPendingAutomaticRecovery: true)
+                guard clock.now < deadline else { break }
+                let data = previewMode ? await simulatedFanDiagnostics?() : await SMCHelperService.diagnostics()
+                try checkFanTestSession(generation, allowPendingAutomaticRecovery: true)
+                guard clock.now < deadline else { break }
+                if let data, let status = try? JSONDecoder().decode(FanDiagnosticPolicy.AutomaticRecoveryStatus.self, from: data),
+                   status.isConfirmed {
+                    updateFanTestReleaseState(released: true)
+                    try checkFanTestSession(generation)
+                    return
+                }
+            }
+            throw FanDiagnosticPolicy.Interruption.automaticRecoveryUnconfirmed
+        }
+        try checkFanTestSession(generation)
     }
 
     private func releaseHardwareFanControl() async -> Bool {
@@ -3709,7 +3761,9 @@ final class FanMonitorService: ObservableObject {
             if previewMode {
                 rpm = target
             } else {
-                guard await updateRealData(isFanTestRead: true) else { throw CancellationError() }
+                guard await updateRealData(isFanTestRead: true) else {
+                    throw FanDiagnosticPolicy.Interruption.telemetryUnavailable
+                }
                 try checkFanTestSession(generation)
                 try checkFanTestThermalDemand(fan, target: target)
                 rpm = lastFanRPMReadings[fan.id]
@@ -3726,9 +3780,8 @@ final class FanMonitorService: ObservableObject {
         }
         let result = fanObservationResult(fan, baseline: baseline, target: target, samples: samples)
         if !previewMode {
-            guard await writeSMCFanState(fanIndex: fan.id, manual: false, targetRPM: nil) else {
-                throw CancellationError()
-            }
+            let released = await writeSMCFanState(fanIndex: fan.id, manual: false, targetRPM: nil)
+            try await confirmFanTestAutomaticControl(released, generation: generation)
         }
         try checkFanTestSession(generation)
         try checkFanTestThermalDemand(fan, target: target)

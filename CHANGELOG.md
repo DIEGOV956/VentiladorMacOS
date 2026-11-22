@@ -6,6 +6,7 @@
 - La evaluación puede comenzar con calor alto o una subida rápida aunque todavía no se detecte una app demandante. Cada registro nuevo conserva el motivo de captura.
 - El entrenamiento de cinco minutos comprueba la cobertura y separa las lecturas posteriores al cierre. Las observaciones parciales conservan su duración real.
 - VoiceOver anuncia la temperatura y las RPM por separado. Los menús indican el perfil activo y ofrecen la vuelta a Automático durante una recuperación.
+- El Auto Test espera brevemente la confirmación del regreso a Automático del servicio de control antes de continuar con la prueba.
 - El instalador verifica la versión de SDK de la app, el helper y el widget y conserva macOS 27.0 como destino mínimo.
 - Restablecer el aprendizaje preserva el orden del borrado y de los pronósticos nuevos en SwiftData.
 - Community Build para Apple Silicon, build 860, con firma ad-hoc y sin notarización.

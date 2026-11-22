@@ -127,6 +127,41 @@ final class FanDiagnosticTests: XCTestCase {
     }
 
     @MainActor
+    func testDiagnosticWaitsForConfirmedAutomaticRecoveryBeforeTryingAFan() async {
+        let monitor = FanMonitorService(previewMode: true)
+        var releases = 0
+        var checks = 0
+        XCTAssertTrue(
+            monitor.installSimulatedFanControl(
+                applyState: { _, _, _ in true },
+                resetAll: {
+                    releases += 1
+                    return releases > 1
+                },
+                diagnostics: {
+                    XCTAssertTrue(monitor.isAutomaticRecoveryPending)
+                    XCTAssertTrue(monitor.fans.allSatisfy { $0.mode == .auto })
+                    XCTAssertEqual(monitor.fanTestProgress, 0)
+                    checks += 1
+                    let recovered = checks == 2
+                    return try? JSONSerialization.data(withJSONObject: [
+                        "automaticRecoveryPending": !recovered,
+                        "lastAutomaticRecoverySucceeded": recovered,
+                        "manualFanIndices": recovered ? [] : [0],
+                        "pendingFanIndices": [],
+                        "powerTransitionSafetyActive": false,
+                    ])
+                }))
+        monitor.startFanTest()
+        await waitForCompletion(monitor)
+
+        XCTAssertEqual(checks, 2)
+        XCTAssertEqual(releases, 2, "Only the initial handoff and the final cleanup send a reset")
+        XCTAssertEqual(monitor.fanTestResults.count, monitor.fans.count)
+        XCTAssertFalse(monitor.isAutomaticRecoveryPending)
+    }
+
+    @MainActor
     func testCancellationOwnsSessionUntilCleanupAndCannotPublishSuccessLater() async {
         let monitor = FanMonitorService(previewMode: true)
         monitor.startFanTest()
