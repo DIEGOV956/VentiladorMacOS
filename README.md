@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Versión 3.3.4 · build 334 · macOS 27 Golden Gate · Apple Silicon arm64</strong>
+  <strong>Código de esta rama · versión 3.3.4 · build 334 · macOS 27 Golden Gate · Apple Silicon arm64</strong>
 </p>
 
 <p align="center">
@@ -27,11 +27,52 @@ Ventilador macOS es una utilidad nativa de barra de menús con motor de Intelige
 
 ## Capturas
 
-### Panel térmico y mapa físico
+### Ventilador macOS 8.6.0
+
+Capturas de la app en Apple Silicon. [Ver la publicación 8.6.0](https://github.com/DIEGOV956/VentiladorMacOS/releases/tag/v8.6.0).
+
+[![Panel de sensores de Ventilador macOS 8.6.0](Assets/Screenshots/v8.6.0-01-panel-sensores.png)](Assets/Screenshots/v8.6.0-01-panel-sensores.png)
+
+| Historial térmico y RPM | Mapa térmico |
+|---|---|
+| [![Historial de temperaturas y RPM](Assets/Screenshots/v8.6.0-02-historial-temperaturas.png)](Assets/Screenshots/v8.6.0-02-historial-temperaturas.png) | [![Mapa térmico con lecturas de sensores y ventiladores](Assets/Screenshots/v8.6.0-04-mapa-termico.png)](Assets/Screenshots/v8.6.0-04-mapa-termico.png) |
+
+| Aprendizaje local | Modo manual |
+|---|---|
+| [![Evaluación de las predicciones del motor inteligente local](Assets/Screenshots/v8.6.0-17-evaluacion-predicciones.png)](Assets/Screenshots/v8.6.0-17-evaluacion-predicciones.png) | [![Panel con control manual de ambos ventiladores](Assets/Screenshots/v8.6.0-18-modo-manual.png)](Assets/Screenshots/v8.6.0-18-modo-manual.png) |
+
+<details>
+<summary>Recorrido de bienvenida en cinco pasos</summary>
+
+| | |
+|---|---|
+| [![Paso 1. Barra de menús](Assets/Screenshots/v8.6.0-12-bienvenida-barra.png)](Assets/Screenshots/v8.6.0-12-bienvenida-barra.png) | [![Paso 2. Modos de ventilación](Assets/Screenshots/v8.6.0-13-bienvenida-modos.png)](Assets/Screenshots/v8.6.0-13-bienvenida-modos.png) |
+| [![Paso 3. Temperaturas](Assets/Screenshots/v8.6.0-14-bienvenida-temperaturas.png)](Assets/Screenshots/v8.6.0-14-bienvenida-temperaturas.png) | [![Paso 4. Modo Inteligente](Assets/Screenshots/v8.6.0-15-bienvenida-inteligente.png)](Assets/Screenshots/v8.6.0-15-bienvenida-inteligente.png) |
+| [![Paso 5. Diagnóstico](Assets/Screenshots/v8.6.0-16-bienvenida-diagnostico.png)](Assets/Screenshots/v8.6.0-16-bienvenida-diagnostico.png) |  |
+
+</details>
+
+<details>
+<summary>Más capturas de ajustes, perfiles y diagnóstico</summary>
+
+| | |
+|---|---|
+| [![Eventos inteligentes y pronóstico térmico](Assets/Screenshots/v8.6.0-03-eventos-y-pronostico.png)](Assets/Screenshots/v8.6.0-03-eventos-y-pronostico.png) | [![Preferencias generales y color de acento](Assets/Screenshots/v8.6.0-05-preferencias-generales.png)](Assets/Screenshots/v8.6.0-05-preferencias-generales.png) |
+| [![Privacidad y aprendizaje local](Assets/Screenshots/v8.6.0-06-privacidad-y-aprendizaje.png)](Assets/Screenshots/v8.6.0-06-privacidad-y-aprendizaje.png) | [![Perfiles y nivel de refrigeración](Assets/Screenshots/v8.6.0-07-perfiles-y-refrigeracion.png)](Assets/Screenshots/v8.6.0-07-perfiles-y-refrigeracion.png) |
+| [![Estado del servicio de control](Assets/Screenshots/v8.6.0-08-control-autorizado.png)](Assets/Screenshots/v8.6.0-08-control-autorizado.png) | [![Prueba de RPM de los ventiladores](Assets/Screenshots/v8.6.0-09-auto-test.png)](Assets/Screenshots/v8.6.0-09-auto-test.png) |
+| [![Diagnóstico de compatibilidad y hardware](Assets/Screenshots/v8.6.0-10-compatibilidad.png)](Assets/Screenshots/v8.6.0-10-compatibilidad.png) | [![Versión 8.6.0 y build 860](Assets/Screenshots/v8.6.0-11-version-860.png)](Assets/Screenshots/v8.6.0-11-version-860.png) |
+| [![Barra de menús en modo Inteligente](Assets/Screenshots/v8.6.0-19-menu-inteligente.png)](Assets/Screenshots/v8.6.0-19-menu-inteligente.png) | [![Barra de menús en modo Manual](Assets/Screenshots/v8.6.0-22-menu-manual.png)](Assets/Screenshots/v8.6.0-22-menu-manual.png) |
+| [![Creación de una curva inteligente por sensor](Assets/Screenshots/v8.6.0-20-crear-curva-inteligente.png)](Assets/Screenshots/v8.6.0-20-crear-curva-inteligente.png) | [![Creación de un perfil de RPM fijas](Assets/Screenshots/v8.6.0-21-crear-perfil-rpm.png)](Assets/Screenshots/v8.6.0-21-crear-perfil-rpm.png) |
+
+</details>
+
+### Demostración de Ventilador macOS 3.3.4
+
+#### Panel térmico y mapa físico
 
 ![Panel térmico de Ventilador macOS 3.3.4](Assets/Media/Reddit/ventilador-3.3.4-hero.png)
 
-### Sensores, historial y aprendizaje local
+#### Sensores, historial y aprendizaje local
 
 | Sensores disponibles | Historial verificable |
 |---|---|
@@ -39,7 +80,7 @@ Ventilador macOS es una utilidad nativa de barra de menús con motor de Intelige
 
 <p align="center"><img src="Assets/Media/Reddit/ventilador-3.3.4-learning.png" width="560" alt="Motor inteligente local con memoria protegida, regresión y PID"></p>
 
-### Video de 14 segundos
+#### Video de 14 segundos
 
 [![Reproducir demostración de Ventilador macOS 3.3.4](Assets/Media/Reddit/ventilador-3.3.4-hero.png)](Assets/Media/Reddit/ventilador-3.3.4-demo.mp4)
 
