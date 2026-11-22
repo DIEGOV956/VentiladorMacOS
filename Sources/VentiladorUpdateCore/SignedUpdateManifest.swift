@@ -32,19 +32,28 @@ public struct SignedUpdateManifest: Codable, Sendable, Equatable {
     }
 
     public var canonicalData: Data {
-        let escapedNotes = releaseNotes
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "\n", with: "\\n")
+        let escapedNotes = sanitizeField(releaseNotes)
+        let escapedVersion = sanitizeField(version)
+        let escapedURL = sanitizeField(downloadURL)
+        let escapedHash = sanitizeField(sha256.lowercased())
+        let escapedPublishedAt = sanitizeField(publishedAt)
         let payload = [
-            "version=\(version)",
+            "version=\(escapedVersion)",
             "build=\(build)",
             "minimumOS=\(minimumOS)",
-            "downloadURL=\(downloadURL)",
-            "sha256=\(sha256.lowercased())",
+            "downloadURL=\(escapedURL)",
+            "sha256=\(escapedHash)",
             "releaseNotes=\(escapedNotes)",
-            "publishedAt=\(publishedAt)"
+            "publishedAt=\(escapedPublishedAt)"
         ].joined(separator: "\n")
         return Data(payload.utf8)
+    }
+
+    private func sanitizeField(_ value: String) -> String {
+        value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\r", with: "\\r")
     }
 
     public func verify(publicKeyBase64: String) -> Bool {
@@ -59,6 +68,32 @@ public struct SignedUpdateManifest: Codable, Sendable, Equatable {
     public mutating func sign(privateKeyData: Data) throws {
         let key = try Curve25519.Signing.PrivateKey(rawRepresentation: privateKeyData)
         signature = try key.signature(for: canonicalData).base64EncodedString()
+    }
+}
+
+/// Structural checks complement signature verification; neither replaces the
+/// other. Keep the URL rules shared with initial requests and redirects.
+public enum UpdateManifestPolicy {
+    public static func isStructurallyValid(_ manifest: SignedUpdateManifest) -> Bool {
+        guard manifest.build > 0,
+              manifest.minimumOS > 0,
+              manifest.version.utf8.count <= 32,
+              UpdateVersionComparator.isValid(manifest.version),
+              manifest.sha256.utf8.count == 64,
+              manifest.sha256.utf8.allSatisfy({ byte in
+                  (48...57).contains(byte) || (65...70).contains(byte) || (97...102).contains(byte)
+              }),
+              let downloadURL = URL(string: manifest.downloadURL),
+              isHTTPSResourceURL(downloadURL) else { return false }
+        return true
+    }
+
+    public static func isHTTPSResourceURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host, !host.isEmpty,
+              url.user == nil, url.password == nil else { return false }
+        if let port = url.port, !(1...65535).contains(port) { return false }
+        return true
     }
 }
 

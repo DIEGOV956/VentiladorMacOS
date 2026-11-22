@@ -4,6 +4,7 @@ import SwiftUI
 
 struct UserAgreementView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.appTheme) private var theme
 
     let isAlreadyAccepted: Bool
     let onAccept: () -> Void
@@ -26,14 +27,14 @@ struct UserAgreementView: View {
                                 .font(.headline)
                             Text(section.body.localized)
                                 .font(.body)
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(AppPalette.secondaryText)
                                 .textSelection(.enabled)
                         }
                     }
 
                     Text("Este texto es una base contractual técnica y transparente; antes de distribuir comercialmente la aplicación conviene que un abogado de la jurisdicción correspondiente lo revise.".localized)
                         .font(.caption)
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(AppPalette.secondaryText)
                         .padding(.top, 4)
                 }
                 .padding(22)
@@ -44,28 +45,33 @@ struct UserAgreementView: View {
             footer
         }
         .frame(width: 680, height: 720)
+        .background(AppPalette.surface)
+        .tint(theme.accent)
     }
 
     private var header: some View {
         HStack(spacing: 13) {
             Image(systemName: "checkmark.shield.fill")
+                .symbolRenderingMode(.hierarchical)
                 .font(.system(size: 28))
-                .foregroundStyle(.green)
+                .foregroundStyle(theme.accent)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Acuerdo de usuario y privacidad".localized)
                     .font(.title3.weight(.bold))
                 Text("Versión %@ · vigente desde %@".localized(UserAgreement.version, UserAgreement.effectiveDate.localized))
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
             }
 
             Spacer()
 
             if isAlreadyAccepted {
                 Label("Aceptado".localized, systemImage: "checkmark.circle.fill")
+                    .symbolRenderingMode(.hierarchical)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.green)
+                    .foregroundStyle(AppPalette.successText)
             }
         }
         .padding(18)
@@ -73,20 +79,28 @@ struct UserAgreementView: View {
 
     private var disclosureStrip: some View {
         HStack(spacing: 10) {
-            disclosure("Sin telemetría".localized, icon: "network.slash", color: .green)
-            disclosure("Aprendizaje local".localized, icon: "brain.head.profile", color: .purple)
-            disclosure("Control opcional".localized, icon: "lock.shield", color: .orange)
-            disclosure("Datos eliminables".localized, icon: "trash", color: .blue)
+            disclosure("Sin telemetría".localized, icon: "network.slash")
+            disclosure("Aprendizaje local".localized, icon: "brain.head.profile")
+            disclosure("Control opcional".localized, icon: "lock.shield")
+            disclosure("Datos eliminables".localized, icon: "trash")
         }
     }
 
-    private func disclosure(_ title: String, icon: String, color: Color) -> some View {
+    private func disclosure(_ title: String, icon: String) -> some View {
         Label(title, systemImage: icon)
+            .symbolRenderingMode(.hierarchical)
             .font(.caption.weight(.semibold))
-            .foregroundStyle(color)
+            .foregroundStyle(theme.accent)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
-            .glassEffect(.regular.tint(color.opacity(0.10)), in: Capsule())
+            .background(theme.subtleFill, in: Capsule())
+            .overlay(
+                Capsule()
+                    .strokeBorder(AppPalette.separator, lineWidth: 0.5)
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityLabel(title)
+            .help(title)
     }
 
     private var footer: some View {
@@ -97,12 +111,17 @@ struct UserAgreementView: View {
                     isOn: $confirmsUnderstanding
                 )
                 .toggleStyle(.checkbox)
+                .accessibilityLabel("Confirmar lectura y entendimiento del acuerdo".localized)
+                .accessibilityHint("Marca esta casilla para habilitar el botón de aceptación".localized)
             }
 
             HStack {
                 Button((isAlreadyAccepted ? "Cerrar" : "Continuar solo con monitoreo").localized) {
                     dismiss()
                 }
+                .buttonStyle(.bordered)
+                .keyboardShortcut(.cancelAction)
+                .help("Cierra esta ventana (Esc)".localized)
 
                 Spacer()
 
@@ -111,10 +130,12 @@ struct UserAgreementView: View {
                         onAccept()
                         dismiss()
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(.green)
+                    .buttonStyle(.borderedProminent)
+                    .tint(theme.accentFill)
+                    .foregroundStyle(.white)
                     .disabled(!confirmsUnderstanding)
                     .keyboardShortcut(.defaultAction)
+                    .help("Acepta el acuerdo y habilita el control manual de ventiladores (Intro)".localized)
                 }
             }
         }

@@ -4,6 +4,58 @@
 import SwiftUI
 import AppKit
 
+extension MenuBarPresentationPolicy {
+    static func maximumFanRPM(in fans: [Fan]) -> Int? {
+        fans.lazy.map(\.actualRPM).filter { $0.isFinite && $0 >= 0 }.max()?.safeInt
+    }
+
+    static func matchesManualTarget(in fans: [Fan], range: ClosedRange<Double>) -> Bool {
+        !fans.isEmpty && fans.allSatisfy { fan in
+            manualTargetFraction(in: [fan]).map(range.contains) ?? false
+        }
+    }
+}
+
+extension FanMenuControlState {
+    @MainActor
+    func requestAutomatic(using monitor: FanMonitorService) -> Bool {
+        guard canRequestAutomaticControl else { return false }
+        if isFanTestRunning {
+            monitor.cancelFanTest()
+            return true
+        }
+        return monitor.activateQuickPreset(.macOSAuto)
+    }
+}
+
+enum MenuBarPanelLayoutPolicy {
+    static let width: CGFloat = 344
+    static let minimumHeight: CGFloat = 320
+    static let maximumHeight: CGFloat = 720
+
+    static func height(availableScreenHeight: CGFloat?) -> CGFloat {
+        guard let availableScreenHeight, availableScreenHeight.isFinite, availableScreenHeight > 24 else {
+            return maximumHeight
+        }
+        return min(maximumHeight, availableScreenHeight - 24)
+    }
+
+    static func fittedHeight(contentHeight: CGFloat, availableScreenHeight: CGFloat?) -> CGFloat {
+        let maxAllowed = height(availableScreenHeight: availableScreenHeight)
+        return min(max(contentHeight, minimumHeight), maxAllowed)
+    }
+}
+
+private struct MenuBarContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
+    }
+}
+
 private enum MenuBarModeChoice: Hashable {
     case automatic
     case smart
@@ -32,42 +84,89 @@ private enum MenuBarModeChoice: Hashable {
 struct MenuBarView: View {
     @ObservedObject var monitor: FanMonitorService
     @Environment(\.openWindow) private var openWindow
+    @Environment(\.openSettings) private var openSettings
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.locale) private var locale
+    @Environment(\.appTheme) private var theme
+    @AppStorage("showMenuBarFanSpeed") private var showMenuBarFanSpeed = false
+    @AppStorage("menuBarDualDisplay") private var menuBarDualDisplay = false
+    @AppStorage("menuBarDynamicColor") private var menuBarDynamicColor = true
     @State private var showUserAgreement = false
     @State private var showCreateProfileSheet = false
+    @State private var contentHeight: CGFloat = 460
     @ObservedObject private var langManager = LanguageManager.shared
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            header
-
-            if !monitor.fans.isEmpty {
-                Divider()
-                fanStatus
-
-                if monitor.canControlFans {
-                    controlSection
-                } else {
-                    authorization
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                header
+                if monitor.isUsingSimulatedTelemetry {
+                    Text("Vista previa: datos simulados".localized)
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.secondaryText)
                 }
-            }
 
-            if !monitor.sensors.isEmpty {
-                Divider()
-                sensorSummary
-            }
+                if !monitor.fans.isEmpty {
+                    fanStatus
+                    controlSection
 
-            if let error = monitor.controlErrorMessage {
-                Label(error, systemImage: "exclamationmark.triangle.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-            }
+                    if !monitor.canControlFans {
+                        if monitor.hasAcceptedCurrentAgreement && monitor.helperAvailable {
+                            safetyStatus
+                        } else {
+                            authorization
+                        }
+                    }
+                } else {
+                    fanlessSection
+                }
 
-            Divider()
-            footer
+                if !monitor.sensors.isEmpty {
+                    sensorSummary
+                }
+
+                thermalContributorsSection
+
+                if let error = monitor.controlErrorMessage {
+                    Label(error, systemImage: "exclamationmark.triangle.fill")
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.dangerText)
+                        .padding(.horizontal, 4)
+                }
+
+                footer
+            }
+            .padding(14)
+            .background(
+                GeometryReader { proxy in
+                    Color.clear.preference(key: MenuBarContentHeightKey.self, value: proxy.size.height)
+                }
+            )
         }
-        .padding(14)
-        .frame(width: 344)
+        .frame(
+            width: MenuBarPanelLayoutPolicy.width,
+            height: panelHeight
+        )
+        // MenuBarExtra supplies the system's native glass. An opaque canvas
+        // here used to hide that material across the entire panel.
+        .background {
+            if reduceTransparency { AppPalette.canvas }
+        }
+        .tint(theme.accent)
+        .transaction { transaction in
+            if reduceMotion {
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+        }
+        .onPreferenceChange(MenuBarContentHeightKey.self) { measuredHeight in
+            if measuredHeight > 0 && abs(measuredHeight - contentHeight) > 2 {
+                contentHeight = measuredHeight
+            }
+        }
         .onAppear { synchronizeMenuBarActivity() }
         .onChange(of: controlActiveState) { _, _ in
             synchronizeMenuBarActivity()
@@ -80,8 +179,15 @@ struct MenuBarView: View {
             )
         }
         .sheet(isPresented: $showCreateProfileSheet) {
-            QuickCreateProfileSheet(monitor: monitor)
+            QuickCreateProfileSheet(monitor: monitor, initialType: .fixedSpeed)
         }
+    }
+
+    private var panelHeight: CGFloat {
+        MenuBarPanelLayoutPolicy.fittedHeight(
+            contentHeight: contentHeight,
+            availableScreenHeight: NSScreen.main?.visibleFrame.height
+        )
     }
 
     private func synchronizeMenuBarActivity() {
@@ -90,58 +196,110 @@ struct MenuBarView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            Image(systemName: "fan.fill")
-                .font(.title2)
-                .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(modeColor)
+            AppBrandIconView(size: 26)
 
             VStack(alignment: .leading, spacing: 1) {
                 Text("Ventilador".localized)
                     .font(.headline)
                 HStack(spacing: 4) {
                     Circle()
-                        .fill(monitor.isConnected ? Color.green : Color.red)
+                        .fill(monitor.hasThermalConnection ? AppPalette.successText : AppPalette.dangerText)
                         .frame(width: 6, height: 6)
-                    Text(monitor.isConnected ? "SMC conectado".localized : "Sin conexión SMC".localized)
+                        .accessibilityHidden(true)
+                    Text(monitor.thermalConnectionDescription.localized)
                     Text("·")
                     Text(modeTitle(for: unifiedMode))
                         .fontWeight(.medium)
                         .foregroundStyle(modeColor)
                 }
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
             }
 
             Spacer()
 
-            HStack(alignment: .firstTextBaseline, spacing: 1) {
-                Text(monitor.menuBarTemperature, format: .number.precision(.fractionLength(0)))
-                    .font(.title2.weight(.semibold))
-                    .monospacedDigit()
-                    .contentTransition(.numericText(value: monitor.menuBarTemperature))
-                Text("°")
-                    .font(.headline)
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                headerTemperature
+                if (showMenuBarFanSpeed || menuBarDualDisplay) && !monitor.fans.isEmpty {
+                    Text("·")
+                        .font(.headline.weight(.bold))
+                        .foregroundStyle(.secondary.opacity(0.6))
+                        .accessibilityHidden(true)
+                    headerFanSpeed
+                }
             }
         }
     }
 
+    private var headerTemperature: some View {
+        let temperature = monitor.menuBarTemperature
+        let valid = temperature.isFinite && temperature > 0
+        let reading = valid ? temperature.formatted(.number.precision(.fractionLength(0)).locale(locale)) : "—"
+        return HStack(alignment: .firstTextBaseline, spacing: 2) {
+            Text(reading)
+                .font(.title2.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(menuBarDynamicColor ? temperatureColor(temperature) : .primary)
+                .contentTransition(.numericText(value: valid ? temperature : 0))
+            Text("°C")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AppPalette.secondaryText)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Temperaturas".localized)
+        .accessibilityValue(valid ? "\(reading) °C" : "No disponible".localized)
+    }
+
+    private var headerFanSpeed: some View {
+        let rpm = MenuBarPresentationPolicy.maximumFanRPM(in: monitor.fans)
+        let reading = rpm?.formatted(.number.locale(locale)) ?? "—"
+        return HStack(alignment: .firstTextBaseline, spacing: 2) {
+            Text(reading)
+                .font(.title3.weight(.semibold))
+                .monospacedDigit()
+            Text("RPM")
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(AppPalette.secondaryText)
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Velocidad".localized)
+        .accessibilityValue(rpm == nil ? "No disponible".localized : "\(reading) \("revoluciones por minuto".localized)")
+    }
+
     private var fanStatus: some View {
         sectionCard {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 sectionTitle("Ventiladores".localized)
                 ForEach(monitor.fans) { fan in
                     HStack(spacing: 8) {
-                        Image(systemName: fan.isStopped ? "pause.circle.fill" : "fan.fill")
-                            .symbolRenderingMode(.hierarchical)
-                            .foregroundStyle(fanColor(fan.speedPercentage))
-                        Text(fan.id == 0 ? "Izquierdo".localized : fan.id == 1 ? "Derecho".localized : fan.name)
+                        DynamicHalftoneFanView(
+                            rpm: fan.actualRPM,
+                            maxRPM: fan.maximumRPM,
+                            isStopped: fan.isStopped,
+                            color: theme.accent,
+                            size: 16,
+                            allowsLiveAnimation: monitor.isMenuBarVisible
+                        )
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(fanDisplayName(for: fan))
+                            if fan.mode == .smart || fan.mode == .gamer {
+                                HStack(spacing: 3) {
+                                    Image(systemName: fan.thermalSourceBinding.systemImage)
+                                        .font(.system(size: 8))
+                                    Text("Referencia: %@".localized(fan.thermalSourceBinding.shortTitle))
+                                        .font(.system(size: 10, weight: .medium))
+                                }
+                                .foregroundStyle(AppPalette.secondaryText)
+                                .help("Referencia térmica configurada para Inteligente. La protección también considera el punto más caliente; las RPM corresponden al ventilador.".localized)
+                            }
+                        }
                         Spacer()
 
                         VStack(alignment: .trailing, spacing: 1) {
                             if fan.isStopped && fan.mode == .auto {
                                 Text("Detenido por macOS".localized)
                                     .fontWeight(.semibold)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(AppPalette.secondaryText)
                             } else {
                                 HStack(alignment: .firstTextBaseline, spacing: 3) {
                                     Text(fan.actualRPM, format: .number.precision(.fractionLength(0)))
@@ -150,86 +308,204 @@ struct MenuBarView: View {
                                         .contentTransition(.numericText(value: fan.actualRPM))
                                     Text("RPM")
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(AppPalette.secondaryText)
                                 }
                             }
 
                             if unifiedMode == nil {
                                 Text(modeTitle(for: fan.mode))
                                     .font(.caption2)
-                                    .foregroundStyle(.tertiary)
+                                    .foregroundStyle(AppPalette.secondaryText)
                             }
                         }
                     }
                     .font(.subheadline)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(fanAccessibilityLabel(for: fan))
                 }
             }
         }
     }
 
+    private var fanlessSection: some View {
+        sectionCard {
+            HStack(spacing: 8) {
+                Image(systemName: "fan.slash")
+                    .font(.subheadline)
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(AppPalette.secondaryText)
+                    .frame(width: 16)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text((monitor.reportedFanCount == 0 ? "Refrigeración pasiva" : "Ventiladores no disponibles").localized)
+                        .font(.subheadline.weight(.medium))
+                    Text(monitor.fanAvailabilityDescription.localized)
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.secondaryText)
+                }
+            }
+            .accessibilityElement(children: .combine)
+        }
+    }
+
+    private func fanDisplayName(for fan: Fan) -> String {
+        MenuBarPresentationPolicy.fanDisplayName(
+            index: fan.id,
+            totalFans: monitor.fans.count,
+            fallbackName: fan.name
+        )
+    }
+
+    private func fanAccessibilityLabel(for fan: Fan) -> String {
+        let name = fanDisplayName(for: fan)
+        let modeSuffix = unifiedMode == nil ? ", \(modeTitle(for: fan.mode))" : ""
+        let referenceSuffix = FanControlModePolicy.usesAdaptiveTarget(fan.mode)
+            ? ", \("Referencia: %@".localized(fan.thermalSourceBinding.shortTitle))" : ""
+        if fan.isStopped && fan.mode == .auto {
+            return "\(name): \("Detenido por macOS".localized)\(modeSuffix)"
+        }
+        return "\(name): \(fan.actualRPM.safeInt) RPM\(modeSuffix)\(referenceSuffix)"
+    }
+
     private var controlSection: some View {
         sectionCard {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     sectionTitle("Modo".localized)
                     Spacer()
-                    if !monitor.pendingFanControls.isEmpty {
+                    if !monitor.canControlFans {
+                        Text("Solo lectura".localized)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AppPalette.secondaryText)
+                    } else if !monitor.pendingFanControls.isEmpty {
                         ProgressView()
                             .controlSize(.small)
                         Text("Aplicando".localized)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppPalette.secondaryText)
                     }
                 }
 
-                Picker("Modo".localized, selection: modeChoiceBinding) {
-                    Text("Auto".localized).tag(MenuBarModeChoice.automatic)
-                    Text("Inteligente".localized).tag(MenuBarModeChoice.smart)
-                    Text("Manual".localized).tag(MenuBarModeChoice.manual)
-                    if currentModeChoice == .mixed {
-                        Text("Mixto".localized).tag(MenuBarModeChoice.mixed)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.segmented)
-                .disabled(!monitor.pendingFanControls.isEmpty)
+                FanModeSelector(
+                    mode: unifiedMode,
+                    canActivate: fanMenuControlState.canActivateProfile,
+                    canRequestAutomatic: fanMenuControlState.canRequestAutomaticControl,
+                    onSelect: selectFanMode
+                )
+                .accessibilityLabel("Modo global de ventilación".localized)
                 .accessibilityHint("Selecciona el modo para todos los ventiladores.".localized)
+                .help("Selecciona el modo de control de ventiladores".localized)
 
-                if currentModeChoice == .smart {
+                if currentModeChoice == .smart && monitor.canControlFans {
                     smartProfileControl
                         .transition(.opacity.combined(with: .move(edge: .top)))
-                } else if currentModeChoice == .manual {
+                } else if currentModeChoice == .manual && monitor.canControlFans {
                     manualControls
                         .transition(.opacity.combined(with: .move(edge: .top)))
+                } else if currentModeChoice == .automatic {
+                    Text("macOS controla la velocidad de los ventiladores.".localized)
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.secondaryText)
                 }
             }
         }
-        .animation(.snappy(duration: 0.22), value: currentModeChoice)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.22), value: currentModeChoice)
     }
 
     private var authorization: some View {
         HStack(spacing: 10) {
             Image(systemName: monitor.hasAcceptedCurrentAgreement ? "lock.shield.fill" : "doc.text.fill")
-                .foregroundStyle(.orange)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(theme.accent)
+                .contentTransition(.symbolEffect(.replace))
+                .accessibilityHidden(true)
             Text((monitor.hasAcceptedCurrentAgreement ? "Control en modo de solo lectura" : "Acuerdo pendiente").localized)
                 .font(.caption)
             Spacer()
-            Button((monitor.hasAcceptedCurrentAgreement ? "Autorizar" : "Revisar").localized) {
+            Button {
                 if monitor.hasAcceptedCurrentAgreement {
                     monitor.installPrivilegedHelper()
                 } else {
                     showUserAgreement = true
                 }
+            } label: {
+                HStack(spacing: 4) {
+                    if monitor.isInstallingHelper {
+                        ProgressView()
+                            .controlSize(.mini)
+                    }
+                    Text((monitor.hasAcceptedCurrentAgreement ? "Autorizar" : "Revisar").localized)
+                }
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(.borderedProminent)
+            .tint(theme.accentFill)
             .controlSize(.small)
             .disabled(monitor.isInstallingHelper)
+            .help(monitor.hasAcceptedCurrentAgreement ? "Instalar componente privilegiado para control manual (SMC)".localized : "Revisar acuerdo de usuario".localized)
+            .accessibilityHint(monitor.hasAcceptedCurrentAgreement ? "Solicita autorización del sistema para controlar ventiladores".localized : "Abre los términos de servicio y privacidad".localized)
         }
-        .padding(10)
-        .glassEffect(
-            .regular.tint(.orange.opacity(0.12)),
-            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+        .padding(12)
+        .background(
+            AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(theme.subtleFill)
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(theme.accent.opacity(0.24), lineWidth: 0.5)
+        }
+    }
+
+    private var safetyStatus: some View {
+        HStack(spacing: 10) {
+            Image(systemName: monitor.isPowerTransitionSafetyActive
+                ? "bolt.horizontal.circle.fill"
+                : "thermometer.medium")
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(AppPalette.warningText)
+                .contentTransition(.symbolEffect(.replace))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(monitor.isSystemThermalSafetyActive || monitor.isSystemThermalHandoffInProgress
+                    ? "Control térmico de macOS".localized
+                    : monitor.isAutomaticRecoveryPending
+                        ? "Recuperación de Automático pendiente".localized
+                    : monitor.hasUnavailableFanLimits
+                        ? "Límites de RPM no disponibles".localized
+                    : monitor.isPowerTransitionSafetyActive
+                        ? "Pausa de seguridad".localized
+                        : "Esperando telemetría térmica".localized)
+                    .font(.caption.weight(.semibold))
+                Text(monitor.isSystemThermalSafetyActive || monitor.isSystemThermalHandoffInProgress
+                    ? "macOS informa de un estado térmico crítico".localized
+                    : monitor.isAutomaticRecoveryPending
+                        ? "Esperando confirmación del controlador".localized
+                    : monitor.hasUnavailableFanLimits
+                        ? "Esperando mínimos y máximos válidos del SMC".localized
+                    : monitor.isPowerTransitionSafetyActive
+                        ? "macOS está estabilizando la alimentación".localized
+                        : "El control se reanudará cuando la señal sea válida".localized)
+                    .font(.caption2)
+                    .foregroundStyle(AppPalette.secondaryText)
+            }
+            Spacer()
+        }
+        .padding(12)
+        .background(
+            AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .fill(AppPalette.warningText.opacity(0.08))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(AppPalette.warningText.opacity(0.24), lineWidth: 0.5)
+        }
     }
 
     private var sensorSummary: some View {
@@ -237,8 +513,13 @@ struct MenuBarView: View {
             VStack(alignment: .leading, spacing: 8) {
                 sectionTitle("Temperaturas".localized)
                 ForEach(temperatureMetrics) { metric in
-                    HStack {
-                        Label(metric.category.displayName, systemImage: metric.category.systemImage)
+                    HStack(spacing: 8) {
+                        Image(systemName: metric.category.systemImage)
+                            .symbolRenderingMode(.hierarchical)
+                            .frame(width: 16)
+                            .foregroundStyle(AppPalette.secondaryText)
+                            .accessibilityHidden(true)
+                        Text(metric.category.displayName)
                             .lineLimit(1)
                         Spacer()
                         Text(metric.temperature, format: .number.precision(.fractionLength(1)))
@@ -247,27 +528,126 @@ struct MenuBarView: View {
                             .foregroundStyle(temperatureColor(metric.temperature))
                         Text("°C")
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppPalette.secondaryText)
                     }
                     .font(.subheadline)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel("\(metric.category.displayName): \(String(format: "%.1f", metric.temperature)) °C")
                 }
             }
         }
     }
 
+    private var thermalContributorsSection: some View {
+        sectionCard {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    sectionTitle("Fuentes de carga".localized)
+                    Spacer()
+                    if monitor.processMonitor.heavyProcessDetected {
+                        HStack(spacing: 4) {
+                            Image(systemName: "flame.fill")
+                                .symbolRenderingMode(.hierarchical)
+                                .accessibilityHidden(true)
+                            Text("Carga alta".localized)
+                        }
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(AppPalette.warningText)
+                    }
+                }
+
+                if !monitor.processMonitor.isEnabled {
+                    Text("Monitoreo de apps desactivado".localized)
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.secondaryText)
+                } else if monitor.processMonitor.thermalContributors.isEmpty {
+                    Text("Sin carga relevante".localized)
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.secondaryText)
+                } else {
+                    ForEach(monitor.processMonitor.thermalContributors.prefix(3)) { contributor in
+                        HStack(spacing: 8) {
+                            Text(contributor.name)
+                                .font(.subheadline)
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            Spacer()
+
+                            HStack(spacing: 6) {
+                                Text("%d %% CPU".localized(Int((contributor.cpuFraction * 100).rounded())))
+                                    .font(.subheadline.weight(.semibold))
+                                    .monospacedDigit()
+                                    .foregroundStyle(
+                                        monitor.processMonitor.heavyProcessDetected &&
+                                        monitor.processMonitor.detectedProcessName == contributor.name
+                                            ? AppPalette.warningText
+                                            : .primary
+                                    )
+
+                                Text("·")
+                                    .font(.caption2)
+                                    .foregroundStyle(AppPalette.secondaryText)
+
+                                Text("%@ MiB".localized(String(format: "%.0f", contributor.residentMemoryMB)))
+                                    .font(.caption)
+                                    .monospacedDigit()
+                                    .foregroundStyle(AppPalette.secondaryText)
+
+                                if contributor.likelyGPUWorkload {
+                                    Image(systemName: "square.stack.3d.up.fill")
+                                        .symbolRenderingMode(.hierarchical)
+                                        .font(.caption2)
+                                        .foregroundStyle(AppPalette.secondaryText)
+                                        .help("Posible trabajo Metal/GPU (inferido)".localized)
+                                        .accessibilityHidden(true)
+                                }
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel(contributorAccessibilityLabel(for: contributor))
+                    }
+                }
+            }
+        }
+        .help("CPU por árbol de procesos: 100 % equivale a un núcleo y puede superarse. Memoria residente en MiB; puede incluir páginas compartidas. La posible carga GPU se infiere por identidad de la app; no es un porcentaje medido.".localized)
+    }
+
+    private func contributorAccessibilityLabel(for contributor: ThermalContributor) -> String {
+        let cpuPercent = Int((contributor.cpuFraction * 100).rounded())
+        let memMB = String(format: "%.0f", contributor.residentMemoryMB)
+        let gpuSuffix = contributor.likelyGPUWorkload ? ", \("Posible trabajo Metal/GPU (inferido)".localized)" : ""
+        return "\(contributor.name): \(cpuPercent)% CPU, \(memMB) MiB\(gpuSuffix)"
+    }
+
     private var footer: some View {
         HStack(spacing: 8) {
             Button {
-                openWindow(id: "main")
-                NSApplication.shared.activate()
+                AppDelegate.openDashboard(using: openWindow)
             } label: {
                 Label("Abrir panel".localized, systemImage: "macwindow")
+                    .lineLimit(1)
             }
-            .buttonStyle(.glassProminent)
+            .buttonStyle(.borderedProminent)
+            .tint(theme.accentFill)
+            .foregroundStyle(.white)
+            .controlSize(.regular)
+            .help("Abrir el panel principal (⌘O)".localized)
+            .accessibilityHint("Muestra la ventana principal con todos los controles y sensores".localized)
+            .keyboardShortcut("o", modifiers: .command)
 
-            SettingsLink {
+            Button {
+                AppDelegate.openSettings(using: openSettings)
+            } label: {
                 Label("Ajustes".localized, systemImage: "gearshape")
+                    .lineLimit(1)
             }
+            .buttonStyle(.bordered)
+            .tint(theme.accent)
+            .controlSize(.regular)
+            .help("Abrir la ventana de ajustes (⌘,)".localized)
+            .accessibilityHint("Abre la configuración de Ventilador".localized)
+            .keyboardShortcut(",", modifiers: .command)
 
             Spacer()
 
@@ -275,144 +655,153 @@ struct MenuBarView: View {
                 NSApplication.shared.terminate(nil)
             } label: {
                 Image(systemName: "power")
+                    .symbolRenderingMode(.hierarchical)
+                    .frame(width: 16, height: 16)
             }
-            .help("Salir".localized)
+            .buttonStyle(.glass)
+            .controlSize(.regular)
+            .frame(minWidth: 28, minHeight: 28)
+            .help("Salir de Ventilador (⌘Q)".localized)
+            .accessibilityLabel("Salir de la aplicación".localized)
+            .accessibilityHint("Cierra la aplicación y restablece los ventiladores al control de macOS".localized)
             .tint(.secondary)
+            .keyboardShortcut("q", modifiers: .command)
         }
     }
 
     private func sectionTitle(_ title: String) -> some View {
-        Text(title)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
+        HStack(spacing: 5) {
+            Capsule()
+                .fill(theme.accent)
+                .frame(width: 3, height: 10)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.primary)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(AppPalette.surface, in: Capsule())
     }
 
     private func sectionCard<Content: View>(
         @ViewBuilder content: () -> Content
     ) -> some View {
         content()
-            .padding(11)
-            .background(
-                .regularMaterial,
-                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-            )
+            .padding(12)
+            // Keep only the section labels and selected controls solid. The
+            // unpainted sections reveal the single native panel material.
             .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(Color.primary.opacity(0.08), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
+                    .strokeBorder(
+                        AppPalette.separator.opacity(contrast == .increased ? 1 : 0.35),
+                        lineWidth: contrast == .increased ? 1 : 0.5
+                    )
             }
     }
 
+    @ViewBuilder
     private func manualPresetButton(
         _ title: String,
         icon: String,
-        tint: Color = .accentColor,
         isSelected: Bool,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: isSelected ? "checkmark.circle.fill" : icon)
-                .frame(maxWidth: .infinity)
+        if isSelected {
+            Button(action: action) {
+                Label(title, systemImage: "checkmark.circle.fill")
+                    .symbolRenderingMode(.hierarchical)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(theme.accentFill)
+            .help("Fijar velocidad de ventiladores a \(title)".localized)
+            .accessibilityLabel("Fijar velocidad a \(title)".localized)
+            .accessibilityHint("Ajusta la velocidad deseada de todos los ventiladores a \(title)".localized)
+            .accessibilityAddTraits(.isSelected)
+        } else {
+            Button(action: action) {
+                Label(title, systemImage: icon)
+                    .symbolRenderingMode(.hierarchical)
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .help("Fijar velocidad de ventiladores a \(title)".localized)
+            .accessibilityLabel("Fijar velocidad a \(title)".localized)
+            .accessibilityHint("Ajusta la velocidad deseada de todos los ventiladores a \(title)".localized)
         }
-        .buttonStyle(.glass)
-        .tint(tint)
     }
 
     private func applySpeed(_ percentage: Double) {
+        HapticFeedback.performAlignment()
         for fan in monitor.fans {
             let rpm = fan.minimumRPM + (fan.maximumRPM - fan.minimumRPM) * percentage
             monitor.setFanTargetRPM(fan.id, rpm: rpm)
         }
     }
 
-    private func fanColor(_ percentage: Double) -> Color {
-        switch percentage {
-        case ..<0.5: .blue
-        case ..<0.8: .orange
-        default: .red
-        }
-    }
-
     private var smartProfileControl: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Divider()
-            HStack(spacing: 8) {
-                Picker("Perfil activo".localized, selection: selectedProfileBinding) {
-                    ForEach(monitor.profileStore.adaptiveProfiles) { profile in
-                        Text(profile.name.localized)
-                        .tag(Optional(profile.id))
-                    }
-                }
-                .pickerStyle(.menu)
-                .frame(maxWidth: .infinity)
-
-                Button {
-                    showCreateProfileSheet = true
-                } label: {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.glass)
-                .help("Nuevo".localized)
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(theme.accent)
+                    .font(.subheadline.weight(.semibold))
+                Text("Control adaptativo e inteligente".localized)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.accent)
             }
+            Text("Regulación continua según telemetría térmica y carga de CPU.".localized)
+                .font(.caption)
+                .foregroundStyle(AppPalette.secondaryText)
         }
+        .padding(.top, 2)
     }
 
     private var manualControls: some View {
         VStack(alignment: .leading, spacing: 8) {
             Divider()
+            CoolingProfilePicker(monitor: monitor, expands: true, fixedSpeedOnly: true) {
+                showCreateProfileSheet = true
+            }
             sectionTitle("Velocidad".localized)
+            ForEach(monitor.fans) { fan in
+                let name = fanDisplayName(for: fan)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(name)
+                        .font(.caption.weight(.medium))
+                        .accessibilityHidden(true)
+                    ManualRPMInputView(
+                        targetRPM: fan.targetRPM ?? fan.controlBaselineRPM,
+                        minimumRPM: fan.minimumRPM,
+                        maximumRPM: fan.maximumRPM
+                    ) { rpm in
+                        monitor.setFanTargetRPM(fan.id, rpm: rpm)
+                    }
+                    ManualFanTargetNotice(status: monitor.manualTargetStatus(for: fan.id))
+                }
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(name)
+                .disabled(!fanMenuControlState.canActivateProfile || monitor.pendingFanControls.contains(fan.id))
+            }
             HStack(spacing: 8) {
                 manualPresetButton(
                     "50 %",
                     icon: "gauge.with.dots.needle.50percent",
-                    isSelected: manualFraction.map { abs($0 - 0.5) <= 0.05 } ?? false
+                    isSelected: MenuBarPresentationPolicy.matchesManualTarget(in: monitor.fans, range: 0.45...0.55)
                 ) {
                     applySpeed(0.5)
                 }
                 manualPresetButton(
                     "Máximo".localized,
                     icon: "wind",
-                    tint: .red,
-                    isSelected: manualFraction.map { $0 >= 0.95 } ?? false
+                    isSelected: MenuBarPresentationPolicy.matchesManualTarget(in: monitor.fans, range: 0.95...1)
                 ) {
                     applySpeed(1)
                 }
             }
-
-            if !monitor.profileStore.fixedSpeedProfiles.isEmpty {
-                Menu {
-                    ForEach(monitor.profileStore.fixedSpeedProfiles) { profile in
-                        Button {
-                            monitor.activateProfile(profile)
-                        } label: {
-                            HStack {
-                                Text(profile.name.localized)
-                                if let fixedRPM = profile.fixedSpeedRPM {
-                                    Text("(\(fixedRPM) RPM)")
-                                }
-                                if activeFixedSpeedProfile?.id == profile.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack {
-                        Label(
-                            activeFixedSpeedProfile?.name.localized ?? "Perfiles".localized,
-                            systemImage: "slider.horizontal.3"
-                        )
-                        Spacer()
-                        if let fixedRPM = activeFixedSpeedProfile?.fixedSpeedRPM {
-                            Text("\(fixedRPM) RPM")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .menuStyle(.button)
-                .buttonStyle(.glass)
-            }
+            .disabled(!fanMenuControlState.canActivateProfile)
         }
     }
 
@@ -424,68 +813,31 @@ struct MenuBarView: View {
         MenuBarModeChoice(mode: unifiedMode)
     }
 
-    private var modeChoiceBinding: Binding<MenuBarModeChoice> {
-        Binding(
-            get: { currentModeChoice },
-            set: { choice in
-                guard let mode = choice.fanMode else { return }
-                if mode == .smart {
-                    monitor.activateSmartMode()
-                    return
-                }
-                for fan in monitor.fans {
-                    monitor.setFanMode(fan.id, mode: mode)
-                }
-            }
-        )
+    private var fanMenuControlState: FanMenuControlState {
+        FanMenuControlState(monitor: monitor)
     }
 
-    private var selectedProfileBinding: Binding<UUID?> {
-        Binding(
-            get: {
-                let selected = monitor.profileStore.selectedProfile
-                return selected?.fixedSpeedRPM == nil
-                    ? selected?.id
-                    : monitor.profileStore.adaptiveProfiles.first?.id
-            },
-            set: { profileID in
-                guard let profileID,
-                      let profile = monitor.profileStore.adaptiveProfiles.first(where: {
-                          $0.id == profileID
-                      }) else {
-                    return
-                }
-                monitor.activateProfile(profile)
-            }
-        )
-    }
-
-    private var manualFraction: Double? {
-        MenuBarPresentationPolicy.manualTargetFraction(in: monitor.fans)
-    }
-
-    private var activeFixedSpeedProfile: FanControlProfile? {
-        guard currentModeChoice == .manual else { return nil }
-        return monitor.profileStore.fixedSpeedProfiles.first { profile in
-            guard let fixedRPM = profile.fixedSpeedRPM else { return false }
-            return monitor.fans.allSatisfy { fan in
-                guard fan.mode == .manual else { return false }
-                let target = fan.targetRPM ?? fan.actualRPM
-                return target.isFinite && abs(target - Double(fixedRPM)) <= 25
+    private func selectFanMode(_ mode: FanMode) {
+        if mode == .auto {
+            guard fanMenuControlState.requestAutomatic(using: monitor) else { return }
+        } else {
+            guard fanMenuControlState.canActivateProfile else { return }
+            if mode == .smart {
+                guard monitor.activateSmartMode() else { return }
+            } else {
+                for fan in monitor.fans { monitor.setFanMode(fan.id, mode: mode) }
             }
         }
+        HapticFeedback.performAlignment()
     }
 
     private var temperatureMetrics: [MenuBarTemperatureMetric] {
-        MenuBarPresentationPolicy.temperatureMetrics(from: monitor.sensors)
+        MenuBarPresentationPolicy.temperatureMetrics(from: monitor.freshSensors.filter(\.isHardwareChannel))
     }
 
     private var modeColor: Color {
         switch unifiedMode {
-        case .auto: return .blue
-        case .smart, .gamer:
-            return monitor.profileStore.selectedProfile?.name == "Gamer" ? .purple : .cyan
-        case .manual: return .orange
+        case .auto, .smart, .gamer, .manual: return theme.accent
         case nil: return .secondary
         }
     }
@@ -493,22 +845,13 @@ struct MenuBarView: View {
     private func modeTitle(for mode: FanMode?) -> String {
         switch mode {
         case .auto: return "Auto".localized
-        case .smart, .gamer:
-            if monitor.profileStore.selectedProfile?.name == "Gamer" {
-                return "Inteligente (Gamer)".localized
-            }
-            return "Inteligente".localized
+        case .smart, .gamer: return "Inteligente".localized
         case .manual: return "Manual".localized
         case nil: return "Mixto".localized
         }
     }
 
     private func temperatureColor(_ temperature: Double) -> Color {
-        switch temperature {
-        case ..<50: .green
-        case 50..<70: .yellow
-        case 70..<85: .orange
-        default: .red
-        }
+        SensorVisualPolicy.temperatureTextColor(for: temperature)
     }
 }

@@ -1,0 +1,36 @@
+{
+  "fill" : {
+    "solid" : "display-p3:0.15662,0.22205,0.72510,1.00000"
+  },
+  "fill-specializations" : {
+    "dark-color" : {
+      "solid" : "display-p3:0.04000,0.04000,0.05000,1.00000"
+    }
+  },
+  "groups" : [
+    {
+      "name" : "Ventilador Fan",
+      "specular" : "off",
+      "layers" : [
+        {
+          "image-name" : "fan_halftone.png",
+          "name" : "Halftone Turbine",
+          "is-glass" : false,
+          "position" : {
+            "scale" : 0.88,
+            "translation-in-points" : [
+              0,
+              0
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "supported-platforms" : {
+    "squares" : [
+      "iOS",
+      "macOS"
+    ]
+  }
+}

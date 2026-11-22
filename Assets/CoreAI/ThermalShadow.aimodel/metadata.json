@@ -1,0 +1,11 @@
+{
+  "license" : "MIT",
+  "creatorDefinedMetadata" : {
+    "ventiladorInputContract" : "features10-parameters321-float32-v1"
+  },
+  "assetVersion" : "2.0",
+  "description" : "Read-only thermal MLP shadow graph; all 321 weights and biases are runtime inputs.",
+  "author" : "Ventilador macOS",
+  "producer" : "coreai-core 1.0.0b3",
+  "creationDate" : "20261108T195240Z"
+}

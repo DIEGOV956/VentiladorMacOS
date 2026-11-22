@@ -4,6 +4,7 @@
 import SwiftUI
 
 struct MotherboardSchematicView: View {
+    @Environment(\.appTheme) private var theme
     @EnvironmentObject private var monitor: FanMonitorService
     @ObservedObject private var langManager = LanguageManager.shared
 
@@ -13,22 +14,24 @@ struct MotherboardSchematicView: View {
                 Image(systemName: "memorychip")
                     .font(.title3)
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.purple)
+                    .foregroundStyle(theme.accent)
+                    .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Diagrama térmico de la Mac".localized)
                         .font(.headline)
-                    Text("Flujo en vivo entre ventiladores y componentes".localized)
+                    Text("Esquema orientativo; no representa la distribución física del equipo.".localized)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppPalette.secondaryText)
                 }
                 Spacer()
                 Label(
-                    (monitor.isConnected ? "Datos en vivo" : "Sin conexión").localized,
-                    systemImage: monitor.isConnected ? "dot.radiowaves.left.and.right" : "exclamationmark.triangle"
+                    monitor.thermalConnectionDescription.localized,
+                    systemImage: monitor.hasThermalConnection ? "dot.radiowaves.left.and.right" : "exclamationmark.triangle"
                 )
                 .font(.caption.weight(.semibold))
                 .symbolRenderingMode(.hierarchical)
-                .foregroundStyle(monitor.isConnected ? .green : .red)
+                .foregroundStyle(monitor.hasThermalConnection ? AppPalette.successText : AppPalette.dangerText)
+                .help(monitor.thermalConnectionDescription.localized)
             }
             .padding(16)
 
@@ -37,227 +40,250 @@ struct MotherboardSchematicView: View {
             GeometryReader { geometry in
                 let width = geometry.size.width
                 let height = geometry.size.height
-                let componentWidth = min(max(width * 0.135, 104), 150)
-                let componentHeight = min(max(height * 0.22, 84), 116)
                 let memoryTemperature = monitor.representativeTemperature(for: .memory)
                 let ssdTemperature = monitor.representativeTemperature(for: .ssd)
                 let batteryTemperature = monitor.representativeTemperature(for: .battery)
                 let ambientTemperature = monitor.representativeTemperature(for: .ambient)
-                let bottomRow = MotherboardBottomRowLayout(
-                    availableWidth: width,
-                    componentWidth: componentWidth,
-                    hasAmbient: ambientTemperature != nil
+                let hasMemory = memoryTemperature != nil
+                let hasSSD = ssdTemperature != nil
+                let layout = MotherboardMapLayout(
+                    size: geometry.size,
+                    hasAmbient: ambientTemperature != nil,
+                    hasMemory: hasMemory,
+                    hasSSD: hasSSD
                 )
 
                 ZStack {
-                    ThermalTraceCanvas(
-                        batteryXFraction: bottomRow.batteryCenterX / max(width, 1),
-                        ambientXFraction: bottomRow.ambientCenterX.map { $0 / max(width, 1) },
-                        hasAmbient: ambientTemperature != nil
-                    )
+                    ThermalTraceCanvas(layout: layout)
 
                     ZStack {
-                            if let leftFan = monitor.fans.first {
-                                FanMapNode(fan: leftFan)
-                                    .frame(width: 104, height: 116)
-                                    .position(
-                                        x: width * MotherboardNodeGrid.leftFanX,
-                                        y: height * MotherboardNodeGrid.primaryY
-                                    )
-                            } else {
-                                FanMapPlaceholder(title: "FAN L")
-                                    .frame(width: 104, height: 116)
-                                    .position(
-                                        x: width * MotherboardNodeGrid.leftFanX,
-                                        y: height * MotherboardNodeGrid.primaryY
-                                    )
-                            }
+                        if let leftFan = monitor.fans.first {
+                            FanMapNode(fan: leftFan, allowsLiveAnimation: monitor.isDashboardVisible)
+                                .frame(width: layout.leftFan.width, height: layout.leftFan.height)
+                                .position(
+                                    x: layout.leftFan.midX,
+                                    y: layout.leftFan.midY
+                                )
+                                .help("Ventilador: %d RPM".localized(leftFan.actualRPM.safeInt))
+                        }
 
+                        if hasMemory, let memoryTemperature {
                             ComponentMapNode(
-                                title: "MEMORIA UNIFICADA",
+                                title: "MEMORIA",
                                 category: .memory,
                                 temperature: memoryTemperature
                             )
-                            .frame(width: componentWidth, height: componentHeight)
+                            .frame(width: layout.memory.width, height: layout.memory.height)
                             .position(
-                                x: width * MotherboardNodeGrid.memoryX,
-                                y: height * MotherboardNodeGrid.secondaryY
+                                x: layout.memory.midX,
+                                y: layout.memory.midY
                             )
+                            .help("Temperatura de la memoria unificada".localized)
+                        }
 
-                            ComponentMapNode(
-                                title: "M-CHIP CPU",
-                                category: .cpu,
-                                temperature: monitor.representativeTemperature(for: .cpu)
-                            )
-                            .frame(width: componentWidth, height: componentHeight)
-                            .position(
-                                x: width * MotherboardNodeGrid.cpuX,
-                                y: height * MotherboardNodeGrid.primaryY
-                            )
+                        ComponentMapNode(
+                            title: "M-CHIP CPU",
+                            category: .cpu,
+                            temperature: monitor.representativeTemperature(for: .cpu)
+                        )
+                        .frame(width: layout.cpu.width, height: layout.cpu.height)
+                        .position(
+                            x: layout.cpu.midX,
+                            y: layout.cpu.midY
+                        )
+                        .help("Temperatura de los núcleos de CPU del procesador Apple Silicon".localized)
 
-                            ComponentMapNode(
-                                title: "M-GPU",
-                                category: .gpu,
-                                temperature: monitor.representativeTemperature(for: .gpu)
-                            )
-                            .frame(width: componentWidth, height: componentHeight)
-                            .position(
-                                x: width * MotherboardNodeGrid.gpuX,
-                                y: height * MotherboardNodeGrid.primaryY
-                            )
+                        ComponentMapNode(
+                            title: "M-GPU",
+                            category: .gpu,
+                            temperature: monitor.representativeTemperature(for: .gpu)
+                        )
+                        .frame(width: layout.gpu.width, height: layout.gpu.height)
+                        .position(
+                            x: layout.gpu.midX,
+                            y: layout.gpu.midY
+                        )
+                        .help("Temperatura de los núcleos gráficos integrados (GPU)".localized)
 
+                        if hasSSD, let ssdTemperature {
                             ComponentMapNode(
                                 title: "SSD",
                                 category: .ssd,
                                 temperature: ssdTemperature
                             )
-                            .frame(width: componentWidth, height: componentHeight)
+                            .frame(width: layout.ssd.width, height: layout.ssd.height)
                             .position(
-                                x: width * MotherboardNodeGrid.ssdX,
-                                y: height * MotherboardNodeGrid.secondaryY
+                                x: layout.ssd.midX,
+                                y: layout.ssd.midY
                             )
-                            .help(
-                                ssdTemperature == nil
-                                    ? "Este Mac no publica un sensor SSD accesible mediante SMC; no es una falla de la unidad.".localized
-                                    : "Temperatura SSD".localized
-                            )
+                            .help("Temperatura SSD".localized)
+                        }
 
-                            if monitor.fans.count > 1 {
-                                FanMapNode(fan: monitor.fans[1])
-                                    .frame(width: 104, height: 116)
-                                    .position(
-                                        x: width * MotherboardNodeGrid.rightFanX,
-                                        y: height * MotherboardNodeGrid.primaryY
-                                    )
-                            } else {
-                                FanMapPlaceholder(title: "FAN R")
-                                    .frame(width: 104, height: 116)
-                                    .position(
-                                        x: width * MotherboardNodeGrid.rightFanX,
-                                        y: height * MotherboardNodeGrid.primaryY
-                                    )
-                            }
-
-                            ComponentMapNode(
-                                title: "BATERÍA",
-                                category: .battery,
-                                temperature: batteryTemperature,
-                                horizontal: ambientTemperature == nil
-                            )
-                            .frame(width: bottomRow.batteryWidth, height: 78)
-                            .position(x: bottomRow.batteryCenterX, y: height * MotherboardNodeGrid.bottomY)
-
-                            if let ambientTemperature, let ambientCenterX = bottomRow.ambientCenterX {
-                                ComponentMapNode(
-                                    title: "AMBIENTE",
-                                    category: .ambient,
-                                    temperature: ambientTemperature
+                        if monitor.fans.count > 1 {
+                            FanMapNode(fan: monitor.fans[1], allowsLiveAnimation: monitor.isDashboardVisible)
+                                .frame(width: layout.rightFan.width, height: layout.rightFan.height)
+                                .position(
+                                    x: layout.rightFan.midX,
+                                    y: layout.rightFan.midY
                                 )
-                                .frame(width: componentWidth, height: 78)
-                                .position(x: ambientCenterX, y: height * MotherboardNodeGrid.bottomY)
-                            }
+                                .help("Ventilador derecho: %d RPM".localized(monitor.fans[1].actualRPM.safeInt))
+                        }
+
+                        ComponentMapNode(
+                            title: "BATERÍA",
+                            category: .battery,
+                            temperature: batteryTemperature,
+                            horizontal: ambientTemperature == nil
+                        )
+                        .frame(width: layout.battery.width, height: layout.battery.height)
+                        .position(x: layout.battery.midX, y: layout.battery.midY)
+                        .help(
+                            batteryTemperature == nil
+                                ? "Temperatura de la batería no expuesta o no disponible".localized
+                                : "Temperatura del paquete de batería del sistema".localized
+                        )
+
+                        if let ambientTemperature, let ambient = layout.ambient {
+                            ComponentMapNode(
+                                title: "AMBIENTE",
+                                category: .ambient,
+                                temperature: ambientTemperature
+                            )
+                            .frame(width: ambient.width, height: ambient.height)
+                            .position(x: ambient.midX, y: ambient.midY)
+                            .help("Temperatura del sensor ambiental dentro del chasis".localized)
+                        }
                     }
                     .frame(width: width, height: height)
                 }
-                .padding(16)
             }
-            .frame(minHeight: 390)
+            .padding(16)
+            .frame(minHeight: MotherboardMapLayout.minimumCanvasSize.height + 32)
         }
+        .background(AppPalette.surface)
+        .tint(theme.accent)
         .accessibilityElement(children: .contain)
     }
 
 }
 
-enum MotherboardNodeGrid {
-    // Every pair adds up to 1.0, keeping the composition mirrored around
-    // the exact horizontal center regardless of window width.
-    static let leftFanX: CGFloat = 0.08
-    static let rightFanX: CGFloat = 0.92
-    static let memoryX: CGFloat = 0.26
-    static let ssdX: CGFloat = 0.74
-    static let cpuX: CGFloat = 0.41
-    static let gpuX: CGFloat = 0.59
+struct MotherboardMapLayout: Sendable {
+    // 650 pt main deck minus its 40 pt padding and this map's 32 pt padding.
+    static let minimumCanvasSize = CGSize(width: 578, height: 358)
+    static let minimumSeparation: CGFloat = 8
 
-    static let secondaryY: CGFloat = 0.29
-    static let primaryY: CGFloat = 0.46
-    static let bottomY: CGFloat = 0.76
-}
+    let leftFan: CGRect
+    let rightFan: CGRect
+    let memory: CGRect
+    let ssd: CGRect
+    let cpu: CGRect
+    let gpu: CGRect
+    let battery: CGRect
+    let ambient: CGRect?
+    let hasMemory: Bool
+    let hasSSD: Bool
 
-struct MotherboardBottomRowLayout: Sendable {
-    let batteryWidth: CGFloat
-    let batteryCenterX: CGFloat
-    let ambientCenterX: CGFloat?
-    let separation: CGFloat
+    init(size: CGSize, hasAmbient: Bool, hasMemory: Bool = true, hasSSD: Bool = true) {
+        self.hasMemory = hasMemory
+        self.hasSSD = hasSSD
+        let width = size.width
+        let componentWidth = min(max(width * 0.135, 112), 150)
+        let componentHeight: CGFloat = 104
+        let fanSize = CGSize(width: 104, height: 116)
+        let bottomHeight: CGFloat = 94
 
-    init(
-        availableWidth: CGFloat,
-        componentWidth: CGFloat,
-        hasBattery: Bool = true,
-        hasAmbient: Bool
-    ) {
-        separation = min(max(availableWidth * 0.035, 24), 40)
-        batteryWidth = hasBattery
-            ? (hasAmbient
-                ? componentWidth
-                : min(max(availableWidth * 0.48, 250), 480))
-            : 0
+        // At the minimum canvas the rows need 314 pt, plus two 8 pt gaps
+        // and symmetric 14 pt margins. Extra height opens up those spaces.
+        let extraHeight = max(size.height - Self.minimumCanvasSize.height, 0)
+        let verticalMargin: CGFloat = 14 + extraHeight * 0.15
+        let rowGap = Self.minimumSeparation + extraHeight * 0.35
+        let topY = verticalMargin
+        let primaryY = topY + componentHeight + rowGap
+        let bottomY = primaryY + fanSize.height + rowGap
 
-        let rowWidth = batteryWidth + (hasBattery && hasAmbient ? separation : 0) +
-            (hasAmbient ? componentWidth : 0)
-        let leading = max((availableWidth - rowWidth) / 2, 12)
-        batteryCenterX = leading + batteryWidth / 2
-        ambientCenterX = hasAmbient
-            ? leading + batteryWidth + (hasBattery ? separation : 0) + componentWidth / 2
-            : nil
-    }
+        func frame(centerX: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
+            CGRect(x: centerX - width / 2, y: y, width: width, height: height)
+        }
 
-    func horizontalGap(toAmbientWithWidth ambientWidth: CGFloat) -> CGFloat? {
-        guard let ambientCenterX else { return nil }
-        let batteryTrailing = batteryCenterX + batteryWidth / 2
-        let ambientLeading = ambientCenterX - ambientWidth / 2
-        return ambientLeading - batteryTrailing
+        let fanCenterX = max(width * 0.08, fanSize.width / 2 + 12)
+        leftFan = frame(centerX: fanCenterX, y: primaryY, width: fanSize.width, height: fanSize.height)
+        rightFan = frame(centerX: width - fanCenterX, y: primaryY, width: fanSize.width, height: fanSize.height)
+
+        memory = frame(centerX: width * 0.26, y: topY, width: componentWidth, height: componentHeight)
+        ssd = frame(centerX: width * 0.74, y: topY, width: componentWidth, height: componentHeight)
+
+        let coreGap = max(Self.minimumSeparation, width * 0.035)
+        let cpuCenterX = (width - componentWidth - coreGap) / 2
+        let coreY = primaryY + (fanSize.height - componentHeight) / 2
+        cpu = frame(centerX: cpuCenterX, y: coreY, width: componentWidth, height: componentHeight)
+        gpu = frame(centerX: width - cpuCenterX, y: coreY, width: componentWidth, height: componentHeight)
+
+        if hasAmbient {
+            let bottomGap = min(max(width * 0.035, 24), 40)
+            let batteryCenterX = (width - componentWidth - bottomGap) / 2
+            battery = frame(centerX: batteryCenterX, y: bottomY, width: componentWidth, height: bottomHeight)
+            ambient = frame(centerX: width - batteryCenterX, y: bottomY, width: componentWidth, height: bottomHeight)
+        } else {
+            battery = frame(
+                centerX: width / 2,
+                y: bottomY,
+                width: min(max(width * 0.48, 250), 480),
+                height: bottomHeight
+            )
+            ambient = nil
+        }
     }
 }
 
 private struct ThermalTraceCanvas: View {
-    let batteryXFraction: CGFloat
-    let ambientXFraction: CGFloat?
-    let hasAmbient: Bool
+    @Environment(\.appTheme) private var theme
+    let layout: MotherboardMapLayout
 
     var body: some View {
         Canvas { context, size in
             var mainTrace = Path()
-            mainTrace.move(to: CGPoint(x: size.width * 0.13, y: size.height * MotherboardNodeGrid.primaryY))
-            mainTrace.addLine(to: CGPoint(x: size.width * 0.87, y: size.height * MotherboardNodeGrid.primaryY))
+            let mainY = layout.cpu.midY
+            mainTrace.move(to: CGPoint(x: layout.leftFan.maxX, y: mainY))
+            mainTrace.addLine(to: CGPoint(x: layout.rightFan.minX, y: mainY))
 
             var branches = Path()
-            branches.move(to: CGPoint(x: size.width * MotherboardNodeGrid.memoryX, y: size.height * 0.42))
-            branches.addLine(to: CGPoint(x: size.width * MotherboardNodeGrid.memoryX, y: size.height * 0.35))
-            branches.move(to: CGPoint(x: size.width * MotherboardNodeGrid.ssdX, y: size.height * 0.42))
-            branches.addLine(to: CGPoint(x: size.width * MotherboardNodeGrid.ssdX, y: size.height * 0.35))
+            if layout.hasMemory {
+                branches.move(to: CGPoint(x: layout.memory.midX, y: layout.memory.maxY))
+                branches.addLine(to: CGPoint(x: layout.memory.midX, y: mainY))
+            }
+            if layout.hasSSD {
+                branches.move(to: CGPoint(x: layout.ssd.midX, y: layout.ssd.maxY))
+                branches.addLine(to: CGPoint(x: layout.ssd.midX, y: mainY))
+            }
 
-            branches.move(to: CGPoint(x: size.width * 0.50, y: size.height * 0.52))
-            branches.addLine(to: CGPoint(x: size.width * 0.50, y: size.height * 0.62))
-            branches.addLine(to: CGPoint(x: size.width * batteryXFraction, y: size.height * 0.70))
+            let bottomJunctionY = (layout.leftFan.maxY + layout.battery.minY) / 2
+            let batterySourceX = layout.ambient == nil ? size.width / 2 : layout.cpu.midX
+            branches.move(to: CGPoint(x: batterySourceX, y: mainY))
+            branches.addLine(to: CGPoint(x: batterySourceX, y: bottomJunctionY))
+            branches.addLine(to: CGPoint(x: layout.battery.midX, y: layout.battery.minY))
 
-            if hasAmbient, let ambientXFraction {
-                branches.move(to: CGPoint(x: size.width * MotherboardNodeGrid.gpuX, y: size.height * 0.52))
-                branches.addLine(to: CGPoint(x: size.width * MotherboardNodeGrid.gpuX, y: size.height * 0.61))
-                branches.addLine(to: CGPoint(x: size.width * ambientXFraction, y: size.height * 0.70))
+            if let ambient = layout.ambient {
+                branches.move(to: CGPoint(x: layout.gpu.midX, y: mainY))
+                branches.addLine(to: CGPoint(x: layout.gpu.midX, y: bottomJunctionY))
+                branches.addLine(to: CGPoint(x: ambient.midX, y: ambient.minY))
             }
 
             context.stroke(
                 mainTrace,
                 with: .linearGradient(
-                    Gradient(colors: [.cyan.opacity(0.4), .pink.opacity(0.5), .orange.opacity(0.4)]),
-                    startPoint: CGPoint(x: 0, y: size.height * 0.46),
-                    endPoint: CGPoint(x: size.width, y: size.height * 0.46)
+                    Gradient(colors: [
+                        theme.accent.opacity(0.4),
+                        theme.accent.opacity(0.5),
+                        theme.accent.opacity(0.4)
+                    ]),
+                    startPoint: CGPoint(x: 0, y: mainY),
+                    endPoint: CGPoint(x: size.width, y: mainY)
                 ),
                 style: StrokeStyle(lineWidth: 1.6, lineCap: .round, dash: [7, 5])
             )
             context.stroke(
                 branches,
-                with: .color(.purple.opacity(0.32)),
+                with: .color(theme.accent.opacity(0.32)),
                 style: StrokeStyle(lineWidth: 1.2, lineCap: .round, dash: [4, 4])
             )
         }
@@ -266,11 +292,15 @@ private struct ThermalTraceCanvas: View {
 }
 
 private struct ComponentMapNode: View {
+    @Environment(\.appTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
     let title: String
     let category: SensorCategory
     let temperature: Double?
     var horizontal = false
     @ObservedObject private var langManager = LanguageManager.shared
+    @State private var isHovered = false
 
     var body: some View {
         Group {
@@ -291,25 +321,37 @@ private struct ComponentMapNode: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glassEffect(
-            .regular.tint(category.accentColor.opacity(0.08)),
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
+        .background(
+            isHovered ? AppPalette.surface : AppPalette.insetSurface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isHovered && contrast != .increased ? theme.accent.opacity(0.45) : AppPalette.separator, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onHover { isHovered = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isHovered)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(title.localized)
+        .accessibilityValue(temperature.map { "\($0.formatted(.number.precision(.fractionLength(1)))) °C" } ?? (category == .memory ? "Integrado en SoC" : "No expuesto").localized)
     }
 
     private var nodeIcon: some View {
         Image(systemName: category.systemImage)
             .font(.title3.weight(.semibold))
-            .foregroundStyle(category.accentColor)
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(theme.accent)
+            .accessibilityHidden(true)
     }
 
     private var nodeText: some View {
         Text(title.localized)
             .font(.caption.weight(.bold))
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.75)
+            .foregroundStyle(AppPalette.secondaryText)
+            .lineLimit(category == .memory ? 2 : 1)
+            .multilineTextAlignment(.center)
+            .fixedSize(horizontal: false, vertical: true)
     }
 
     @ViewBuilder
@@ -322,22 +364,17 @@ private struct ComponentMapNode: View {
                     .foregroundStyle(color(for: temperature))
                 Text("°C")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
             }
         } else {
-            Text("No expuesto".localized)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+            Text((category == .memory ? "Integrado en SoC" : "No expuesto").localized)
+                .font(.system(size: category == .memory ? 10.5 : 12, weight: .semibold))
+                .foregroundStyle(AppPalette.secondaryText)
         }
     }
 
     private func color(for temperature: Double) -> Color {
-        switch temperature {
-        case ..<55: .green
-        case ..<75: .yellow
-        case ..<88: .orange
-        default: .red
-        }
+        SensorVisualPolicy.temperatureTextColor(for: temperature)
     }
 }
 
@@ -346,75 +383,103 @@ private struct FanMapPlaceholder: View {
 
     var body: some View {
         VStack(spacing: 7) {
-            Image(systemName: "fan")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 38, height: 38)
-                .foregroundStyle(.secondary)
+            DynamicHalftoneFanView(
+                rpm: 0,
+                maxRPM: 0,
+                isStopped: true,
+                color: .secondary.opacity(0.4),
+                size: 40,
+                allowsLiveAnimation: false
+            )
 
             Text(title)
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
 
             Text("No expuesto".localized)
                 .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
                 .multilineTextAlignment(.center)
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glassEffect(
-            .regular.tint(Color.secondary.opacity(0.06)),
+        .background(
+            AppPalette.insetSurface,
             in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(AppPalette.separator, lineWidth: 1)
+        )
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
+        .accessibilityValue("No disponible en este modelo".localized)
     }
 }
 
 private struct FanMapNode: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.appTheme) private var theme
     let fan: Fan
+    var allowsLiveAnimation: Bool = true
     @ObservedObject private var langManager = LanguageManager.shared
+    @State private var isHovered = false
 
     var body: some View {
         VStack(spacing: 7) {
-            Image(systemName: "fan.fill")
-                .resizable()
-                .scaledToFit()
-                .frame(width: 42, height: 42)
-                .foregroundStyle(fanColor)
+            DynamicHalftoneFanView(
+                rpm: fan.actualRPM,
+                maxRPM: fan.maximumRPM,
+                isStopped: fan.isStopped && fan.mode == .auto,
+                color: fanColor,
+                size: 44,
+                allowsLiveAnimation: allowsLiveAnimation
+            )
 
             Text(fan.id == 0 ? "FAN L" : fan.id == 1 ? "FAN R" : "FAN \(fan.id + 1)")
                 .font(.caption2.weight(.bold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
 
             if fan.isStopped && fan.mode == .auto {
                 Text("DETENIDO".localized)
                     .font(.caption2.weight(.bold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
             } else {
-                Text(fan.actualRPM, format: .number.precision(.fractionLength(0)))
-                    .font(.subheadline.weight(.bold))
-                    .monospacedDigit()
-                    .contentTransition(.numericText(value: fan.actualRPM))
-                Text("RPM")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                HStack(alignment: .firstTextBaseline, spacing: 3) {
+                    Text(fan.actualRPM, format: .number.precision(.fractionLength(0)))
+                        .font(.subheadline.weight(.bold))
+                        .monospacedDigit()
+                        .contentTransition(.numericText(value: fan.actualRPM))
+                    Text("RPM")
+                        .font(.caption2)
+                        .foregroundStyle(AppPalette.secondaryText)
+                }
+                .lineLimit(1)
             }
         }
         .padding(10)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .glassEffect(
-            .regular.tint(fanColor.opacity(0.10)),
+        .background(
+            isHovered ? AppPalette.surface : AppPalette.insetSurface,
             in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isHovered && contrast != .increased ? theme.accent.opacity(0.45) : AppPalette.separator, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onHover { isHovered = $0 }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: isHovered)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel(fan.id == 0 ? "Ventilador izquierdo".localized : fan.id == 1 ? "Ventilador derecho".localized : "Ventilador %d".localized(fan.id + 1))
+        .accessibilityValue(fan.isStopped && fan.mode == .auto ? "Detenido".localized : "\(fan.actualRPM.safeInt) RPM")
+        .help(fan.isStopped && fan.mode == .auto
+            ? (fan.id == 0 ? "Ventilador izquierdo: Detenido por macOS".localized : fan.id == 1 ? "Ventilador derecho: Detenido por macOS".localized : "Ventilador %d: Detenido".localized(fan.id + 1))
+            : (fan.id == 0 ? "Ventilador izquierdo: %d RPM".localized(fan.actualRPM.safeInt) : fan.id == 1 ? "Ventilador derecho: %d RPM".localized(fan.actualRPM.safeInt) : "Ventilador %d: %d RPM".localized(fan.id + 1, fan.actualRPM.safeInt)))
     }
 
     private var fanColor: Color {
-        switch fan.speedPercentage {
-        case ..<0.5: .cyan
-        case ..<0.8: .orange
-        default: .red
-        }
+        theme.accent
     }
 }

@@ -1,5 +1,5 @@
 // DashboardView.swift
-// The original Mac Control Deck identity, rebuilt with macOS 27 Liquid Glass.
+// Mac Control Deck with native materials, semantic surfaces, and controls.
 
 import SwiftUI
 import Charts
@@ -20,38 +20,6 @@ private enum DeckTab: String, CaseIterable, Identifiable {
     }
 }
 
-private enum DeckPreset: String, CaseIterable, Identifiable {
-    case automatic = "Auto"
-    case smart = "Inteligente"
-    case gamer = "Gamer"
-    case silent = "Silencioso"
-    case performance = "Rendimiento"
-    case maximum = "Máximo"
-
-    var id: Self { self }
-
-    var icon: String {
-        switch self {
-        case .automatic: "arrow.triangle.2.circlepath"
-        case .smart: "sparkles"
-        case .gamer: "gamecontroller.fill"
-        case .silent: "speaker.slash"
-        case .performance: "flame"
-        case .maximum: "wind"
-        }
-    }
-
-    var color: Color {
-        switch self {
-        case .automatic: .blue
-        case .smart: .cyan
-        case .gamer: .purple
-        case .silent: .green
-        case .performance: .orange
-        case .maximum: .red
-        }
-    }
-}
 
 private enum HistoryWindow: Int, CaseIterable, Identifiable {
     case oneHour = 1
@@ -73,17 +41,30 @@ private enum HistoryWindow: Int, CaseIterable, Identifiable {
 }
 
 struct DashboardView: View {
+    var isWelcomePresented = false
+    @Environment(\.appTheme) private var theme
     @EnvironmentObject private var monitor: FanMonitorService
     @Environment(\.openSettings) private var openSettings
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotionEnabled
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @ObservedObject private var langManager = LanguageManager.shared
 
-    @State private var selectedTab: DeckTab = .physical
+    @AppStorage("dashboardSelectedTab") private var selectedTab: DeckTab = .physical
     @State private var selectedSensorCategory: SensorCategory?
     @State private var showUserAgreement = false
     @State private var showCreateProfileSheet = false
     @State private var showLearningInsights = false
-    @State private var historyWindow: HistoryWindow = .oneDay
+    @AppStorage("dashboardHistoryWindow") private var historyWindow: HistoryWindow = .oneDay
+    @State private var collapsedCategories: Set<SensorCategory> = [.other, .ambient, .memory, .ssd, .battery]
+    @State private var showsCalculatedReadings = false
+    @State private var showsUnverifiedReadings = false
+    @State private var sensorSearch = ""
+    @State private var collapsedSearchCategories: Set<SensorCategory> = []
+    @State private var showsSearchCalculatedReadings = true
+    @State private var showsSearchUnverifiedReadings = true
+    @State private var selectedHistoryDate: Date?
+    @FocusState private var isSensorSearchFocused: Bool
 
     var body: some View {
         ZStack {
@@ -98,13 +79,20 @@ struct DashboardView: View {
             }
         }
         .ignoresSafeArea()
-        .alert("No se pudo cambiar la velocidad".localized, isPresented: controlAlertBinding) {
-            if !monitor.helperAvailable {
-                Button("Autorizar control".localized) { monitor.installPrivilegedHelper() }
-            }
-            Button("Aceptar".localized, role: .cancel) { monitor.controlErrorMessage = nil }
-        } message: {
-            Text((monitor.controlErrorMessage ?? "El cambio no pudo completarse.").localized)
+        .tint(theme.accent)
+        .transaction { transaction in
+            guard !allowsLiveAnimation else { return }
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+        .onAppear { normalizeSelectedSensorCategory() }
+        .onChange(of: monitor.sensors.map(\.id)) { _, _ in
+            normalizeSelectedSensorCategory()
+        }
+        .onChange(of: sensorSearch) { _, _ in
+            collapsedSearchCategories = []
+            showsSearchCalculatedReadings = true
+            showsSearchUnverifiedReadings = true
         }
         .sheet(isPresented: $showUserAgreement) {
             UserAgreementView(
@@ -120,44 +108,54 @@ struct DashboardView: View {
                 HStack {
                     Label("Motor inteligente local".localized, systemImage: "brain.head.profile")
                         .font(.headline)
+                        .symbolRenderingMode(.hierarchical)
                     Spacer()
                     Button("Cerrar".localized) { showLearningInsights = false }
+                        .buttonStyle(.bordered)
+                        .keyboardShortcut(.cancelAction)
+                        .help("Cierra esta ventana (Esc)".localized)
                 }
                 .padding()
                 Divider()
                 LearningInsightsView(engine: monitor.learningEngine)
             }
-            .frame(width: 700, height: 700)
+            .frame(width: 720, height: 700)
         }
         .onAppear {
             synchronizeDashboardActivity()
-            if !monitor.hasAcceptedCurrentAgreement {
-                showUserAgreement = true
-            }
         }
         .onChange(of: controlActiveState) { _, _ in
             synchronizeDashboardActivity()
         }
         .onDisappear { monitor.isDashboardVisible = false }
-        .background {
-            Group {
-                Button("") { selectedTab = .sensors }.keyboardShortcut("1", modifiers: .command)
-                Button("") { selectedTab = .history }.keyboardShortcut("2", modifiers: .command)
-                Button("") { selectedTab = .physical }.keyboardShortcut("3", modifiers: .command)
-                Button("") { showCreateProfileSheet = true }.keyboardShortcut("n", modifiers: .command)
-            }
-            .opacity(0)
-            .allowsHitTesting(false)
-        }
+        .focusedSceneValue(\.dashboardActions, dashboardCommandsBlocked ? nil : DashboardActions(
+            showSensors: { selectedTab = .sensors },
+            showHistory: { selectedTab = .history },
+            showPhysicalMap: { selectedTab = .physical },
+            searchSensors: {
+                selectedTab = .sensors
+                isSensorSearchFocused = true
+            },
+            showLearning: { showLearningInsights = true },
+            createProfile: { showCreateProfileSheet = true }
+        ))
     }
 
     // MARK: - Control deck
 
+    private var dashboardCommandsBlocked: Bool {
+        isWelcomePresented || showUserAgreement || showCreateProfileSheet ||
+            showLearningInsights
+    }
+
     private var controlDeck: some View {
         VStack(spacing: 0) {
+            WindowDragArea()
+                .frame(height: 24)
+                .accessibilityHidden(true)
+
             brandHeader
                 .padding(.horizontal, 16)
-                .padding(.top, 24)
                 .padding(.bottom, 8)
 
             ScrollView {
@@ -169,32 +167,29 @@ struct DashboardView: View {
                         controlAccessCard
                     }
 
+                    controlErrorNotice
+
                     if monitor.fans.isEmpty {
                         fanlessCard
                     } else {
-                        GlassEffectContainer(spacing: 8) {
-                            VStack(spacing: 8) {
-                                ForEach(Array(monitor.fans.enumerated()), id: \.element.id) { index, fan in
-                                    FanCardView(
-                                        fan: fan,
-                                        canControl: monitor.canControlFans,
-                                        isApplying: monitor.pendingFanControls.contains(fan.id),
-                                        profileStore: monitor.profileStore,
-                                        onModeChanged: { monitor.setFanMode(fan.id, mode: $0) },
-                                        onTargetRPMChanged: { monitor.setFanTargetRPM(fan.id, rpm: $0) },
-                                        onProfileActivated: { monitor.activateProfile($0) }
-                                    )
+                        VStack(spacing: 8) {
+                            ForEach(monitor.fans) { fan in
+                                FanCardView(
+                                    fan: fan,
+                                    canControl: FanMenuControlState(monitor: monitor).canActivateProfile,
+                                    isApplying: monitor.pendingFanControls.contains(fan.id),
+                                    onModeChanged: { monitor.setFanMode(fan.id, mode: $0) },
+                                    onTargetRPMChanged: { monitor.setFanTargetRPM(fan.id, rpm: $0) },
+                                    onThermalBindingChanged: { monitor.setThermalBinding(for: fan.id, binding: $0) },
+                                    allowsLiveAnimation: allowsLiveAnimation,
+                                    manualTargetStatus: monitor.manualTargetStatus(for: fan.id),
+                                    isFanTestRunning: monitor.isFanTestRunning
+                                )
+                            }
 
-                                    if index == 0 && monitor.fans.count > 1 && monitor.fans.contains(where: { $0.mode == .smart || $0.mode == .gamer }) {
-                                        smartProfilesSection
-                                            .transition(.opacity.combined(with: .move(edge: .top)))
-                                    }
-                                }
-
-                                if monitor.fans.count == 1 && monitor.fans.contains(where: { $0.mode == .smart || $0.mode == .gamer }) {
-                                    smartProfilesSection
-                                        .transition(.opacity.combined(with: .move(edge: .top)))
-                                }
+                            if monitor.fans.contains(where: { $0.mode == .smart || $0.mode == .gamer }) {
+                                smartProfilesSection
+                                    .transition(.opacity.combined(with: .move(edge: .top)))
                             }
                         }
                     }
@@ -202,12 +197,19 @@ struct DashboardView: View {
                 .padding(.horizontal, 16)
                 .padding(.bottom, 16)
             }
-            .scrollIndicators(.hidden)
+            // The intelligent card can extend below the initial viewport;
+            // automatic indicators make that continuation discoverable while
+            // preserving the clean deck when the panel is idle.
+            .scrollIndicators(.automatic)
             .scrollEdgeEffectStyle(.hard, for: .top)
         }
-        .background(.ultraThinMaterial)
-        .overlay(alignment: .trailing) {
-            Divider()
+        .background {
+            if reduceTransparency {
+                AppPalette.canvas
+            } else {
+                VisualEffectView(material: .sidebar, blendingMode: .behindWindow)
+                    .overlay(AppPalette.canvas.opacity(0.94))
+            }
         }
     }
 
@@ -219,113 +221,99 @@ struct DashboardView: View {
         monitor.isDashboardVisible = controlActiveState == .key
     }
 
+    private var allowsLiveAnimation: Bool {
+        DashboardAnimationPolicy.allowsLiveAnimation(
+            isDashboardActive: monitor.isDashboardVisible,
+            reduceMotionEnabled: reduceMotionEnabled
+        )
+    }
+
     private var brandHeader: some View {
         HStack(spacing: 10) {
-            ZStack {
-                Circle()
-                    .fill(.cyan.opacity(0.14))
-                Image(systemName: "fan.fill")
-                    .font(.system(size: 14, weight: .bold))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.cyan)
-            }
-            .frame(width: 28, height: 28)
-            .glassEffect(.regular, in: Circle())
+            AppBrandIconView(size: 28)
 
-            VStack(alignment: .leading, spacing: 0) {
-                Text("VENTILADOR".localized)
-                    .font(.system(size: 13, weight: .heavy, design: .default))
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text("VENTILADOR".localized)
+                        .font(.system(size: 13, weight: .bold, design: .default))
+                    Text(AppMetadata.version)
+                        .font(.system(size: 10, weight: .bold, design: .default))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Capsule().fill(theme.subtleFill))
+                        .foregroundStyle(theme.accent)
+                }
                 Text("Mac Control Deck".localized)
-                    .font(.system(size: 10, weight: .regular))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(AppPalette.secondaryText)
             }
 
-            Spacer()
+            WindowDragArea()
+                .accessibilityHidden(true)
 
             Circle()
-                .fill(monitor.isConnected ? Color.green : Color.red)
-                .frame(width: 7, height: 7)
-                .shadow(color: monitor.isConnected ? .green.opacity(0.8) : .red.opacity(0.8), radius: 3)
-                .help(monitor.isConnected ? "SMC conectado".localized : "SMC no disponible".localized)
+                .fill(monitor.hasThermalConnection ? AppPalette.successText : AppPalette.dangerText)
+                .frame(width: 8, height: 8)
+
+                .help(monitor.thermalConnectionDescription.localized)
+                .accessibilityLabel(monitor.thermalConnectionDescription.localized)
         }
         .frame(height: 32)
+        .background(WindowDragArea())
     }
 
     private var smartProfilesSection: some View {
-        let activeProfile = monitor.profileStore.selectedProfile
-        let activeColor: Color = {
-            switch activeProfile?.name {
-            case "Gamer": return .purple
-            case "Rendimiento": return .orange
-            case "Equilibrado": return .cyan
-            case "Silencioso": return .green
-            default: return .cyan
-            }
-        }()
-
+        let evaluation = monitor.controlEvaluationSummary
         return VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .firstTextBaseline) {
-                HStack(spacing: 5) {
-                    Image(systemName: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(activeColor)
-                    Text("Perfil inteligente".localized)
-                        .font(.subheadline.weight(.semibold))
-                }
+                Label("Inteligencia térmica".localized, systemImage: "sparkles")
+                    .font(.subheadline.weight(.semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(theme.accent)
                 Spacer()
-                if let activeProfile {
-                    Text(activeProfile.name.localized)
-                        .font(.subheadline.weight(.bold))
-                        .foregroundStyle(activeColor)
+                if monitor.isAdaptiveSafetyFallbackActive {
+                    Text("Respaldo seguro".localized)
+                        .font(.system(size: 10, weight: .semibold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(AppPalette.warningText.opacity(0.10), in: Capsule())
+                        .foregroundStyle(AppPalette.warningText)
                 }
             }
+            Text("Equilibra silencio, temperatura y rendimiento automáticamente. Aprende de la carga y activa una respuesta de juego cuando hace falta.".localized)
+                .font(.caption)
+                .foregroundStyle(AppPalette.secondaryText)
+                .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 5) {
-                ForEach(monitor.profileStore.adaptiveProfiles) { profile in
-                    let isSelected = monitor.profileStore.selectedProfileID == profile.id
-                    let profileColor: Color = {
-                        switch profile.name {
-                        case "Gamer": return .purple
-                        case "Rendimiento": return .orange
-                        case "Equilibrado": return .cyan
-                        case "Silencioso": return .green
-                        default: return .blue
-                        }
-                    }()
-                    let profileIcon: String = {
-                        switch profile.name {
-                        case "Gamer": return "gamecontroller.fill"
-                        case "Rendimiento": return "flame.fill"
-                        case "Equilibrado": return "sparkles"
-                        case "Silencioso": return "speaker.slash.fill"
-                        default: return "slider.horizontal.3"
-                        }
-                    }()
-
-                    Button {
-                        monitor.profileStore.selectedProfileID = profile.id
-                        monitor.activateProfile(profile)
-                    } label: {
-                        HStack(spacing: 3) {
-                            Image(systemName: profileIcon)
-                                .font(.system(size: 10, weight: .semibold))
-                            Text(profile.name.localized)
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.75)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: 28)
-                        .foregroundStyle(isSelected ? profileColor : .secondary)
+            if !monitor.hardwareCalibration.explanation.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "cpu")
+                        .font(.system(size: 10.5))
+                        .symbolRenderingMode(.hierarchical)
+                        .accessibilityHidden(true)
+                    Text(monitor.hardwareCalibration.explanation.localized)
+                        .font(.system(size: 10.5, weight: .medium))
+                    Spacer()
+                    if let mae = evaluation.forecastMAECelsius {
+                        Text("Error %@ °C".localized(String(format: "%.1f", mae)))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(AppPalette.secondaryText)
                     }
-                    .buttonStyle(.glass(.regular.tint(isSelected ? profileColor.opacity(0.22) : nil)))
-                    .help(profile.name.localized)
                 }
+                .foregroundStyle(AppPalette.secondaryText)
             }
 
             learningProgressStrip
         }
         .padding(10)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .background(
+            AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder((monitor.isAdaptiveSafetyFallbackActive ? AppPalette.warningText : theme.accent).opacity(0.2), lineWidth: 1)
+        )
     }
 
     private var learningProgressStrip: some View {
@@ -377,16 +365,26 @@ struct DashboardView: View {
                 HStack(spacing: 8) {
                     Image(systemName: activity.isObserving ? "brain.fill" : "brain.head.profile")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(activity.isObserving ? .cyan : .purple)
-                        .symbolEffect(.pulse, isActive: activity.isObserving)
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(theme.accent)
+                        .symbolEffect(
+                            .pulse,
+                            isActive: DashboardAnimationPolicy.shouldPulseLearningIndicator(
+                                isDashboardActive: monitor.isDashboardVisible,
+                                isObserving: activity.isObserving,
+                                reduceMotionEnabled: reduceMotionEnabled
+                            )
+                        )
+                        .contentTransition(.symbolEffect(.replace))
+                        .accessibilityHidden(true)
 
                     VStack(alignment: .leading, spacing: 1) {
                         Text(title)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.primary)
                         Text(detail)
-                            .font(.system(size: 9.5))
-                            .foregroundStyle(.secondary)
+                            .font(.caption2)
+                            .foregroundStyle(AppPalette.secondaryText)
                             .lineLimit(1)
                     }
 
@@ -396,24 +394,31 @@ struct DashboardView: View {
                          ? "\(Int(activity.progressToNextCheckpoint * 100))%"
                          : "\(Int(maturity * 100))%")
                         .font(.caption2.monospacedDigit().weight(.semibold))
-                        .foregroundStyle(activity.isObserving ? .cyan : .purple)
+                        .foregroundStyle(theme.accent)
 
                     Image(systemName: "chevron.right")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(.tertiary)
+                        .foregroundStyle(AppPalette.secondaryText)
+                        .accessibilityHidden(true)
                 }
 
                 ProgressView(
                     value: activity.isObserving ? activity.progressToNextCheckpoint : maturity
                 )
-                .tint(activity.isObserving ? .cyan : .purple)
+                .tint(theme.accent)
+                .accessibilityHidden(true)
             }
             .padding(8)
-            .background(.white.opacity(0.035), in: RoundedRectangle(cornerRadius: 10))
+            .background(AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 10))
             .contentShape(RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
-        .help("Ver cómo aprende el motor inteligente".localized)
+        .help("Ver cómo aprende el motor inteligente (⌘5)".localized)
+        .accessibilityLabel("\(title): \(detail)")
+        .accessibilityValue(activity.isObserving
+            ? "\(Int(activity.progressToNextCheckpoint * 100)) %"
+            : "\(Int(maturity * 100)) %")
+        .accessibilityHint("Abre la ventana detallada del motor inteligente local".localized)
     }
 
     private var thermalHeadroomCard: some View {
@@ -423,75 +428,121 @@ struct DashboardView: View {
                 Label("Reserva térmica".localized, systemImage: "gauge.with.dots.needle.50percent")
                     .font(.caption.weight(.semibold))
                     .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
                 Spacer()
                 Text(fraction, format: .percent.precision(.fractionLength(0)))
                     .font(.subheadline.weight(.bold))
                     .monospacedDigit()
                     .contentTransition(.numericText(value: fraction))
-                    .foregroundStyle(headroomColor(fraction))
+                    .foregroundStyle(fraction < 0.3 ? AppPalette.textColor(for: headroomColor(fraction)) : .primary)
             }
 
             ProgressView(value: fraction)
-                .tint(headroomColor(fraction))
+                .tint(fraction < 0.3 ? headroomColor(fraction) : theme.accent)
+                .accessibilityHidden(true)
 
             Text(headroomDescription(fraction).localized)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
         }
         .padding(10)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 15, style: .continuous))
+        .background(
+            AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(AppPalette.separator, lineWidth: 1)
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("Reserva térmica".localized)
+        .accessibilityValue("\(Int(fraction * 100)) %, \(headroomDescription(fraction).localized)")
+    }
+
+    /// A background control failure must never present an alert on this scene:
+    /// SwiftUI would reveal even a suppressed dashboard and promote it to the Dock.
+    @ViewBuilder
+    private var controlErrorNotice: some View {
+        if let error = monitor.controlErrorMessage {
+            VStack(alignment: .leading, spacing: 6) {
+                Label("No se pudo cambiar la velocidad".localized, systemImage: "exclamationmark.circle")
+                    .font(.subheadline.weight(.semibold))
+                Text(error.localized)
+                    .font(.callout)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+            }
+            .foregroundStyle(AppPalette.dangerText)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(13)
+            .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .accessibilityElement(children: .combine)
+            .accessibilityIdentifier("fan-control-error-notice")
+        }
     }
 
     private var controlAccessCard: some View {
-        HStack(spacing: 10) {
-            Image(systemName: monitor.hasAcceptedCurrentAgreement ? "lock.shield.fill" : "doc.text.fill")
+        let telemetryUnavailable = !monitor.isThermalTelemetryFresh
+        let systemSafety = monitor.isSystemThermalSafetyActive || monitor.isSystemThermalHandoffInProgress
+        let limitsUnavailable = monitor.hasUnavailableFanLimits
+        let recoveryPending = monitor.isAutomaticRecoveryPending
+        return HStack(spacing: 10) {
+            Image(systemName: telemetryUnavailable ? "sensor.tag.radiowaves.forward.slash" : (monitor.hasAcceptedCurrentAgreement ? "lock.shield.fill" : "doc.text.fill"))
                 .font(.title3)
-                .foregroundStyle(.orange)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(AppPalette.warningText)
+                .contentTransition(.symbolEffect(.replace))
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text((monitor.hasAcceptedCurrentAgreement ? "Control en modo lectura" : "Acuerdo pendiente").localized)
+                Text((systemSafety ? "Control térmico de macOS" : recoveryPending ? "Recuperación de Automático pendiente" : limitsUnavailable ? "Límites de RPM no disponibles" : telemetryUnavailable ? "Señal térmica crítica no disponible" : (monitor.hasAcceptedCurrentAgreement ? "Control en modo lectura" : "Acuerdo pendiente")).localized)
                     .font(.subheadline.weight(.semibold))
-                Text((monitor.hasAcceptedCurrentAgreement ? "Autoriza para cambiar las RPM" : "Revisa las condiciones del control SMC").localized)
+                Text((systemSafety ? "macOS informa de un estado térmico crítico" : recoveryPending ? "Esperando confirmación del controlador" : limitsUnavailable ? "Esperando mínimos y máximos válidos del SMC" : telemetryUnavailable ? "La app mantiene Automático hasta recuperar CPU/GPU" : (monitor.hasAcceptedCurrentAgreement ? "Autoriza para cambiar las RPM" : "Revisa las condiciones del control SMC")).localized)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
             }
 
             Spacer()
 
-            Button((monitor.hasAcceptedCurrentAgreement ? "Autorizar" : "Revisar").localized) {
-                if monitor.hasAcceptedCurrentAgreement {
-                    monitor.installPrivilegedHelper()
-                } else {
-                    showUserAgreement = true
+            if !telemetryUnavailable && !systemSafety && !limitsUnavailable && !recoveryPending {
+                Button((monitor.hasAcceptedCurrentAgreement ? "Autorizar" : "Revisar").localized) {
+                    if monitor.hasAcceptedCurrentAgreement {
+                        monitor.installPrivilegedHelper()
+                    } else {
+                        showUserAgreement = true
+                    }
                 }
-            }
-                .buttonStyle(.glassProminent)
-                .tint(.orange)
+                .buttonStyle(.borderedProminent)
+                .tint(theme.accentFill)
                 .controlSize(.small)
                 .disabled(monitor.isInstallingHelper)
+                .help(monitor.hasAcceptedCurrentAgreement ? "Instalar componente privilegiado para control manual (SMC)".localized : "Revisar y aceptar acuerdo de usuario".localized)
+                .accessibilityHint(monitor.hasAcceptedCurrentAgreement ? "Solicita autorización del sistema para controlar ventiladores".localized : "Abre los términos de servicio y privacidad".localized)
+            }
         }
         .padding(13)
-        .glassEffect(
-            .regular.tint(.orange.opacity(0.14)),
-            in: RoundedRectangle(cornerRadius: 18, style: .continuous)
-        )
+        .background(AppPalette.surface, in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(AppPalette.warningText, lineWidth: 1)
+        }
     }
 
     private var fanlessCard: some View {
         ContentUnavailableView(
-            "Refrigeración pasiva".localized,
-            systemImage: "wind.slash",
-            description: Text("Este Mac no expone ventiladores controlables; el monitoreo térmico continúa activo.".localized)
+            (monitor.reportedFanCount == 0 ? "Refrigeración pasiva" : "Ventiladores no disponibles").localized,
+            systemImage: "fan.slash",
+            description: Text(monitor.fanAvailabilityDescription.localized)
         )
+        .symbolRenderingMode(.hierarchical)
         .frame(maxWidth: .infinity, minHeight: 170)
         .background(
             .ultraThinMaterial,
-            in: RoundedRectangle(cornerRadius: 22, style: .continuous)
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
         )
         .overlay {
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6)
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(AppPalette.separator, lineWidth: 0.6)
         }
     }
 
@@ -499,37 +550,44 @@ struct DashboardView: View {
 
     private var mainDeck: some View {
         VStack(spacing: 16) {
-            mainDeckTopBar
+            VStack(spacing: 0) {
+                WindowDragArea()
+                    .frame(height: 24)
+                    .accessibilityHidden(true)
+                mainDeckTopBar
+            }
+            .background(WindowDragArea())
+
             statusGrid
             contentPanel
         }
-        .padding(.top, 34)
         .padding(.horizontal, 20)
         .padding(.bottom, 20)
     }
 
     private var mainDeckTopBar: some View {
-        GeometryReader { geometry in
-            if geometry.size.width >= 700 {
-                ZStack {
-                    deckTabPicker
-                        .frame(width: min(340, geometry.size.width * 0.42))
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12) {
+                deckTabPicker.fixedSize(horizontal: true, vertical: false)
+                WindowDragArea()
+                    .frame(minWidth: 8)
+                    .accessibilityHidden(true)
+                mainDeckActions.fixedSize(horizontal: true, vertical: false)
+            }
+            .frame(height: 32)
 
-                    HStack {
-                        Spacer()
-                        mainDeckActions
-                    }
-                }
-            } else {
-                HStack(spacing: 12) {
-                    deckTabPicker
-                        .frame(maxWidth: min(340, geometry.size.width * 0.52))
-                    Spacer(minLength: 12)
+            VStack(alignment: .leading, spacing: 8) {
+                deckTabPicker
+                HStack {
+                    WindowDragArea().accessibilityHidden(true)
                     mainDeckActions
                 }
+                .frame(height: 32)
             }
+            .frame(height: 72)
         }
-        .frame(height: 32)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(WindowDragArea())
     }
 
     private var deckTabPicker: some View {
@@ -541,107 +599,91 @@ struct DashboardView: View {
         }
         .labelsHidden()
         .pickerStyle(.segmented)
+        .controlSize(.regular)
+        .tint(theme.accentFill)
+        .accessibilityLabel("Vistas del panel".localized)
+        .accessibilityHint("Alterna entre telemetría de sensores (⌘1), historial (⌘2) y mapa físico (⌘3)".localized)
+        .help("Cambiar vista: Sensores (⌘1), Historial (⌘2), Mapa físico (⌘3)".localized)
     }
 
     private var mainDeckActions: some View {
-        HStack(spacing: 8) {
-                // SMC Status
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(monitor.isConnected ? Color.green : Color.orange)
-                        .frame(width: 6, height: 6)
-                        .shadow(color: (monitor.isConnected ? Color.green : Color.orange).opacity(0.6), radius: 3)
-                    Text(monitor.isConnected ? "SMC conectado".localized : "Solo lectura".localized)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 4)
-                .glassEffect(.regular, in: Capsule())
+        GlassEffectContainer(spacing: 8) {
+            HStack(spacing: 8) {
+                    // SMC Status
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(monitor.hasThermalConnection ? AppPalette.successText : AppPalette.warningText)
+                            .frame(width: 6, height: 6)
 
-                // Profile Selector Menu
-                Menu {
-                    Text("Perfil Térmico Activo".localized)
-                    Divider()
-                    Text("Inteligente".localized)
-                    ForEach(monitor.profileStore.adaptiveProfiles) { profile in
-                        Button {
-                            monitor.activateProfile(profile)
-                        } label: {
-                            HStack {
-                                Text(profile.name.localized)
-                                if monitor.profileStore.selectedProfileID == profile.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                    if !monitor.profileStore.fixedSpeedProfiles.isEmpty {
-                        Divider()
-                        Text("Manual".localized)
-                        ForEach(monitor.profileStore.fixedSpeedProfiles) { profile in
-                            Button {
-                                monitor.activateProfile(profile)
-                            } label: {
-                                HStack {
-                                    Text(profile.name.localized)
-                                    if let fixedRPM = profile.fixedSpeedRPM {
-                                        Text("(\(fixedRPM) RPM)")
-                                    }
-                                    if monitor.profileStore.selectedProfileID == profile.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Divider()
-                    Button {
-                        showCreateProfileSheet = true
-                    } label: {
-                        Label("Crear nuevo perfil con velocidad/nombre...".localized, systemImage: "plus.circle")
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(monitor.profileStore.selectedProfile?.name.localized ?? "Perfil".localized)
-                            .font(.caption.weight(.medium))
+                            .accessibilityHidden(true)
+                        Text(monitor.thermalConnectionDescription.localized)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AppPalette.secondaryText)
                     }
                     .padding(.horizontal, 9)
                     .padding(.vertical, 4)
-                    .glassEffect(.regular, in: Capsule())
-                }
-                .buttonStyle(.plain)
+                    .background(AppPalette.surface, in: Capsule())
+                    .fixedSize(horizontal: true, vertical: false)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityLabel(monitor.thermalConnectionDescription.localized)
+                    .help(monitor.thermalConnectionDescription.localized)
 
-                if !monitor.canControlFans {
-                    Button {
-                        if monitor.hasAcceptedCurrentAgreement {
-                            monitor.installPrivilegedHelper()
-                        } else {
-                            showUserAgreement = true
-                        }
-                    } label: {
-                        Label("Autorizar".localized, systemImage: "lock.shield")
-                            .font(.caption.weight(.semibold))
+                    CoolingProfilePicker(monitor: monitor) {
+                        showCreateProfileSheet = true
                     }
-                    .buttonStyle(.glassProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
-                }
+                    .help("Seleccionar o crear un perfil de ventilación (⌘N)".localized)
 
-                // Settings Button
-                Button {
-                    openSettings()
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .glassEffect(.regular, in: Circle())
-                }
-                .buttonStyle(.plain)
-                .help("Abrir ajustes".localized)
+                    if !monitor.canControlFans {
+                        Button {
+                            if monitor.hasAcceptedCurrentAgreement {
+                                monitor.installPrivilegedHelper()
+                            } else {
+                                showUserAgreement = true
+                            }
+                        } label: {
+                            Label("Autorizar".localized, systemImage: "lock.shield")
+                                .font(.caption.weight(.semibold))
+                                .symbolRenderingMode(.hierarchical)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(theme.accentFill)
+                        .controlSize(.small)
+                        .help("Autorizar control SMC para modificar velocidad de ventiladores".localized)
+                        .accessibilityHint("Instala el asistente privilegiado con autorización del sistema".localized)
+                    }
+
+                    // Learning Insights Button
+                    Button {
+                        showLearningInsights = true
+                    } label: {
+                        Image(systemName: "brain.head.profile")
+                            .font(.system(size: 13, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(theme.accent)
+                            .frame(width: 32, height: 32)
+                            .appControlGlass(in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Modelos de aprendizaje e inteligencia térmica (⌘5)".localized)
+                    .accessibilityLabel("Modelos de aprendizaje e inteligencia térmica".localized)
+                    .accessibilityHint("Abre el panel del motor de aprendizaje inteligente local".localized)
+
+                    // Settings Button
+                    Button {
+                        AppDelegate.openSettings(using: openSettings)
+                    } label: {
+                        Image(systemName: "gearshape.fill")
+                            .font(.system(size: 13, weight: .semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(AppPalette.secondaryText)
+                            .frame(width: 32, height: 32)
+                            .appControlGlass(in: Circle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Abrir ajustes (⌘,)".localized)
+                    .accessibilityLabel("Abrir ajustes".localized)
+                    .accessibilityHint("Abre la ventana de configuración y preferencias".localized)
+            }
         }
     }
 
@@ -668,13 +710,14 @@ struct DashboardView: View {
             HStack(spacing: 12) {
                 Label(panelStatusText, systemImage: panelStatusIcon)
                     .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
 
                 Spacer()
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(.ultraThinMaterial)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppPalette.insetSurface, in: Rectangle())
 
             Divider()
 
@@ -691,21 +734,124 @@ struct DashboardView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .background(
+            AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 24, style: .continuous)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .strokeBorder(AppPalette.separator, lineWidth: 1)
+        )
+    }
+
+    fileprivate struct CategorySensorGroup: Identifiable {
+        let category: SensorCategory
+        let sensors: [TemperatureSensor]
+        let peakTemperature: Double
+        var id: String { category.rawValue }
+    }
+
+    private func groupedSensors(in snapshot: SensorBrowserSnapshot) -> [CategorySensorGroup] {
+        return SensorCategory.allCases.compactMap { cat in
+            guard let catSensors = snapshot.hardwareByCategory[cat] else { return nil }
+            let peak = catSensors.reduce(0.0) { maximum, sensor in
+                guard monitor.isSensorFresh(sensor.id), sensor.temperature.isFinite else { return maximum }
+                return max(maximum, sensor.temperature)
+            }
+            return CategorySensorGroup(category: cat, sensors: catSensors, peakTemperature: peak)
+        }
     }
 
     private var sensorsPanel: some View {
-        VStack(spacing: 0) {
+        let snapshot = SensorBrowserSnapshot(sensors: monitor.sensors,
+            query: SensorBrowserQuery(sensorSearch), category: selectedSensorCategory)
+        return VStack(spacing: 0) {
             compositeTemperatureStrip
+                .padding([.horizontal, .top], 16)
+
+            sensorBrowserToolbar(readingCount: snapshot.count)
                 .padding(16)
 
             Divider()
                 .padding(.horizontal, 16)
 
             ScrollView {
-                LazyVStack(spacing: 3) {
-                    ForEach(filteredSensors) { sensor in
-                        SensorTelemetryRow(sensor: sensor)
+                LazyVStack(spacing: 10) {
+                    if !monitor.isUsingSimulatedTelemetry {
+                        Text("Canales reportados por macOS. El recuento no equivale a sensores físicos únicos; la clasificación por componente es orientativa.".localized)
+                            .font(.caption)
+                            .foregroundStyle(AppPalette.secondaryText)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    if snapshot.isEmpty {
+                        ContentUnavailableView {
+                            Label((isSearchingSensors ? "Sin coincidencias" : "Sin lecturas disponibles").localized,
+                                  systemImage: isSearchingSensors ? "magnifyingglass" : "sensor.tag.radiowaves.forward.slash")
+                        } description: {
+                            Text((isSearchingSensors
+                                  ? "Prueba con otro nombre, clave SMC o categoría."
+                                  : "Las lecturas aparecerán cuando el Mac publique datos de sensores.").localized)
+                        } actions: {
+                            if isSearchingSensors || selectedSensorCategory != nil {
+                                Button("Restablecer filtros".localized) {
+                                    sensorSearch = ""
+                                    selectedSensorCategory = nil
+                                }
+                            }
+                        }
+                        .frame(maxWidth: .infinity, minHeight: 180)
+                    } else if selectedSensorCategory != nil {
+                        VStack(spacing: 3) {
+                            ForEach(snapshot.hardwareChannels) { sensor in
+                                SensorTelemetryRow(
+                                    sensor: sensor,
+                                    isFresh: monitor.isSensorFresh(sensor.id)
+                                )
+                            }
+                        }
+                    } else {
+                        ForEach(groupedSensors(in: snapshot)) { group in
+                            CategorySensorsCardView(
+                                group: group,
+                                isCollapsed: (isSearchingSensors ? collapsedSearchCategories : collapsedCategories).contains(group.category),
+                                peakColor: temperatureColor(group.peakTemperature),
+                                isFresh: { monitor.isSensorFresh($0) },
+                                onToggle: {
+                                    withAnimation(.snappy(duration: 0.2)) {
+                                        if isSearchingSensors {
+                                            if collapsedSearchCategories.contains(group.category) {
+                                                collapsedSearchCategories.remove(group.category)
+                                            } else {
+                                                collapsedSearchCategories.insert(group.category)
+                                            }
+                                        } else if collapsedCategories.contains(group.category) {
+                                            collapsedCategories.remove(group.category)
+                                        } else {
+                                            collapsedCategories.insert(group.category)
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                    if !snapshot.calculatedReadings.isEmpty {
+                        derivedReadingsSection(
+                            title: "Valores calculados",
+                            detail: "Promedios y máximos derivados de otras lecturas; no son sensores físicos.",
+                            readings: snapshot.calculatedReadings,
+                            isExpanded: searchExpansion($showsCalculatedReadings, temporary: $showsSearchCalculatedReadings)
+                        )
+                    }
+                    if !snapshot.unverifiedReadings.isEmpty {
+                        derivedReadingsSection(
+                            title: "Origen no identificado",
+                            detail: "Estas lecturas no tienen un origen de hardware verificado.",
+                            readings: snapshot.unverifiedReadings,
+                            isExpanded: searchExpansion($showsUnverifiedReadings, temporary: $showsSearchUnverifiedReadings)
+                        )
                     }
                 }
                 .padding(16)
@@ -714,53 +860,145 @@ struct DashboardView: View {
         }
     }
 
+    private func sensorBrowserToolbar(readingCount: Int) -> some View {
+        HStack(spacing: 12) {
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass")
+                    .foregroundStyle(.secondary)
+                    .accessibilityHidden(true)
+                TextField("Buscar nombre, clave u origen".localized, text: $sensorSearch)
+                    .textFieldStyle(.plain)
+                    .focused($isSensorSearchFocused)
+                    .accessibilityLabel("Buscar sensores".localized)
+                    .onExitCommand { sensorSearch = "" }
+                if !sensorSearch.isEmpty {
+                    Button {
+                        sensorSearch = ""
+                        isSensorSearchFocused = true
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 24, height: 24)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Borrar búsqueda".localized)
+                    .help("Borrar búsqueda".localized)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minWidth: 140, minHeight: 32)
+            .background(AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 8))
+            .overlay {
+                RoundedRectangle(cornerRadius: 8)
+                    .strokeBorder(isSensorSearchFocused ? theme.accent : AppPalette.separator,
+                                  lineWidth: isSensorSearchFocused ? 2 : 1)
+            }
+
+            Picker("Categoría".localized, selection: $selectedSensorCategory) {
+                Text("Todos".localized).tag(nil as SensorCategory?)
+                ForEach(availableSensorCategories, id: \.self) { category in
+                    Text(category.displayName).tag(category as SensorCategory?)
+                }
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .fixedSize()
+            .accessibilityLabel("Filtrar por categoría de sensor".localized)
+
+            Text((readingCount == 1 ? "%d lectura" : "%d lecturas").localized(readingCount))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(AppPalette.secondaryText)
+                .fixedSize()
+        }
+    }
+
+    private func searchExpansion(_ stored: Binding<Bool>, temporary: Binding<Bool>) -> Binding<Bool> {
+        Binding(get: { isSearchingSensors ? temporary.wrappedValue : stored.wrappedValue },
+                set: {
+                    if isSearchingSensors { temporary.wrappedValue = $0 }
+                    else { stored.wrappedValue = $0 }
+                })
+    }
+
+    private func derivedReadingsSection(
+        title: String, detail: String, readings: [TemperatureSensor], isExpanded: Binding<Bool>
+    ) -> some View {
+        DisclosureGroup(isExpanded: isExpanded) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(detail.localized)
+                    .font(.caption)
+                    .foregroundStyle(AppPalette.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+                ForEach(readings) { sensor in
+                    SensorTelemetryRow(sensor: sensor, isFresh: monitor.isSensorFresh(sensor.id))
+                }
+            }
+            .padding(.top, 8)
+        } label: {
+            HStack {
+                Text(title.localized).font(.subheadline.weight(.semibold))
+                Text((readings.count == 1 ? "%d lectura" : "%d lecturas").localized(readings.count))
+                    .font(.caption)
+                    .foregroundStyle(AppPalette.secondaryText)
+            }
+        }
+        .padding(12)
+        .background(AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 14))
+        .overlay {
+            RoundedRectangle(cornerRadius: 14)
+                .strokeBorder(AppPalette.separator.opacity(0.4), lineWidth: 1)
+        }
+    }
+
     private var compositeTemperatureStrip: some View {
         HStack(spacing: 12) {
             Image(systemName: "waveform.path.ecg")
                 .font(.title3.weight(.semibold))
-                .foregroundStyle(temperatureColor(monitor.compositeTemperature))
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(theme.accent)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text("Temperatura compuesta".localized)
                     .font(.headline)
-                Text("Índice térmico combinado de los sensores activos".localized)
+                Text("Valor calculado con las lecturas térmicas disponibles".localized)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
             }
 
             Spacer()
 
-            HStack(spacing: 6) {
-                Text("\("Categoría".localized):")
-                    .font(.subheadline.weight(.medium))
-                    .foregroundStyle(.secondary)
-
-                Picker("", selection: $selectedSensorCategory) {
-                    Text("Todos".localized).tag(nil as SensorCategory?)
-                    ForEach(availableSensorCategories, id: \.self) { category in
-                        Text(category.displayName).tag(category as SensorCategory?)
-                    }
-                }
-                .labelsHidden()
-                .pickerStyle(.menu)
-                .fixedSize()
-            }
-
-            Text(monitor.compositeTemperature, format: .number.precision(.fractionLength(1)))
+            Text(monitor.isThermalTelemetryFresh ? String(format: "%.1f", monitor.compositeTemperature) : "—")
                 .font(.title2.weight(.bold))
                 .monospacedDigit()
                 .foregroundStyle(temperatureColor(monitor.compositeTemperature))
                 .contentTransition(.numericText(value: monitor.compositeTemperature))
             Text("°C")
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
         }
         .padding(14)
-        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .accessibilityElement(children: .contain)
     }
 
     private var historyPanel: some View {
-        ScrollView {
+        // Materialize each filtered series once per render instead of scanning
+        // the retained history again for every axis, mark and summary label.
+        let chartHistory = self.chartHistory
+        let rpmHistory = self.rpmHistory
+        let chartLearningEvents = self.chartLearningEvents
+        let timeDomain = HistoryChartInspection.timeDomain(
+            timestamps: chartHistory.map(\.timestamp) + rpmHistory.map(\.timestamp) + chartLearningEvents.map(\.timestamp)
+        )
+        let maximum = chartHistory.map(\.temperature).max() ?? 0
+        let minimum = chartHistory.map(\.temperature).min() ?? 0
+        let inspection = HistoryChartInspection.nearest(to: selectedHistoryDate, in: chartHistory)
+        let summary = "Intervalo %@ · mínimo %@ °C · pico %@ °C · %d eventos inteligentes".localized(
+            historyWindow.label, String(format: "%.1f", minimum),
+            String(format: "%.1f", maximum), chartLearningEvents.count
+        )
+        return ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
                     VStack(alignment: .leading, spacing: 2) {
@@ -768,7 +1006,7 @@ struct DashboardView: View {
                             .font(.headline)
                         Text("Temperatura, RPM y decisiones del motor inteligente".localized)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(AppPalette.secondaryText)
                     }
                     Spacer()
                     Picker("Intervalo".localized, selection: $historyWindow) {
@@ -777,46 +1015,86 @@ struct DashboardView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.regular)
+                    .tint(theme.accentFill)
                     .frame(width: 230)
-                    Label("Pico %d°C".localized(maxTemperature.safeInt), systemImage: "flame.fill")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(maxTemperature > 80 ? .red : .orange)
+                    .help("Seleccionar ventana de tiempo para el gráfico de historial".localized)
+                    .accessibilityLabel("Intervalo de tiempo del gráfico".localized)
+
+                    if !chartHistory.isEmpty {
+                        Label("Pico %d°C".localized(maximum.safeInt), systemImage: "flame.fill")
+                            .font(.caption.weight(.semibold))
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(maximum >= 70 ? SensorVisualPolicy.temperatureTextColor(for: maximum) : .primary)
+                    }
                 }
 
-                Chart {
-                    ForEach(chartHistory) { point in
-                        LineMark(
-                            x: .value("Hora", point.timestamp),
-                            y: .value("Temperatura", point.temperature)
-                        )
-                        .foregroundStyle(by: .value("Sensor", sensorName(for: point.sensorId)))
-                        .interpolationMethod(.linear)
-                        .lineStyle(StrokeStyle(lineWidth: 2))
+                if !chartHistory.isEmpty {
+                    if let inspection {
+                        historyInspectionReadout(inspection)
                     }
-                    ForEach(chartLearningEvents.suffix(8)) { event in
-                        RuleMark(x: .value("Evento inteligente", event.timestamp))
-                            .foregroundStyle(eventColor(event).opacity(0.55))
-                            .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                    let axis = ChartAxisLayout(values: chartHistory.map(\.temperature), height: 180, minimumSpan: 20)
+                    Chart {
+                        ForEach(chartHistory) { point in
+                            LineMark(
+                                x: .value("Hora", point.timestamp),
+                                y: .value("Temperatura", point.temperature)
+                            )
+                        .foregroundStyle(by: .value("Serie térmica".localized, sensorName(for: point.sensorId)))
+                            .interpolationMethod(.linear)
+                            .lineStyle(StrokeStyle(lineWidth: 2,
+                                dash: point.sensorId == ThermalHistorySeriesID.composite ? [5, 3] : []))
+                        }
+                        ForEach(chartLearningEvents.suffix(8)) { event in
+                            RuleMark(x: .value("Evento inteligente", event.timestamp))
+                                .foregroundStyle(eventColor(event).opacity(0.55))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        }
+                        if selectedHistoryDate != nil, let inspection {
+                            RuleMark(x: .value("Hora".localized, inspection.timestamp))
+                                .foregroundStyle(Color.primary.opacity(0.5))
+                                .lineStyle(StrokeStyle(lineWidth: 1, dash: [2, 3]))
+                                .accessibilityHidden(true)
+                        }
                     }
-                }
-                .chartYAxis {
-                    AxisMarks(position: .leading) { value in
-                        AxisGridLine()
-                        AxisValueLabel {
-                            if let temperature = value.as(Double.self) {
-                                Text("\(temperature.safeInt)°")
+                    .chartForegroundStyleScale([
+                        sensorName(for: ThermalHistorySeriesID.maximum): theme.accent,
+                        sensorName(for: ThermalHistorySeriesID.composite): AppPalette.chartSecondary
+                    ])
+                    .chartYScale(domain: axis.domain)
+                    .chartXScale(domain: timeDomain)
+                    .chartYAxis {
+                        AxisMarks(position: .leading, values: axis.ticks) { value in
+                            AxisGridLine()
+                            AxisValueLabel {
+                                if let temperature = value.as(Double.self) {
+                                    Text("\(temperature.safeInt)°")
+                                        .font(.caption2)
+                                        .monospacedDigit()
+                                }
                             }
                         }
                     }
+                    .frame(height: 260)
+                    .chartOverlay { proxy in
+                        historyChartOverlay(proxy: proxy, points: chartHistory)
+                    }
+                    .accessibilityLabel("Gráfico del historial térmico".localized)
+                    .accessibilityValue(summary)
+                    Text("Selecciona un punto del gráfico para consultar sus lecturas.".localized)
+                        .font(.caption)
+                        .foregroundStyle(AppPalette.secondaryText)
+                } else {
+                    ContentUnavailableView("Sin datos suficientes".localized, systemImage: "chart.xyaxis.line")
+                        .frame(maxWidth: .infinity, minHeight: 140)
                 }
-                .frame(minHeight: 230)
-                .accessibilityLabel("Gráfico del historial térmico".localized)
-                .accessibilityValue(historyAccessibilitySummary)
 
                 if !rpmHistory.isEmpty {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Respuesta de ventiladores".localized)
                             .font(.subheadline.weight(.semibold))
+                        let axis = ChartAxisLayout(values: rpmHistory.map(\.rpm), height: 120, minimumSpan: 1000)
                         Chart(rpmHistory) { point in
                             LineMark(
                                 x: .value("Hora", point.timestamp),
@@ -824,12 +1102,28 @@ struct DashboardView: View {
                             )
                             .foregroundStyle(by: .value("Serie", rpmSeriesName(point.seriesID)))
                             .interpolationMethod(.linear)
-                            .lineStyle(StrokeStyle(lineWidth: 1.8))
+                            .lineStyle(StrokeStyle(lineWidth: 1.8,
+                                dash: point.seriesID == "rpm.target" ? [5, 3] : []))
                         }
+                        .chartForegroundStyleScale([
+                            "RPM real".localized: theme.accent,
+                            "RPM objetivo".localized: AppPalette.chartSecondary
+                        ])
+                        .chartYScale(domain: axis.domain)
+                        .chartXScale(domain: timeDomain)
                         .chartYAxis {
-                            AxisMarks(position: .leading)
+                            AxisMarks(position: .leading, values: axis.ticks) { value in
+                                AxisGridLine()
+                                AxisValueLabel {
+                                    if let rpm = value.as(Double.self) {
+                                        Text(rpm.safeInt, format: .number)
+                                            .font(.caption2)
+                                            .monospacedDigit()
+                                    }
+                                }
+                            }
                         }
-                        .frame(height: 125)
+                        .frame(height: 156)
                         .accessibilityLabel("Gráfico de RPM reales y objetivo".localized)
                     }
                 }
@@ -838,11 +1132,14 @@ struct DashboardView: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Actividad inteligente verificable".localized, systemImage: "brain.head.profile")
                             .font(.subheadline.weight(.semibold))
+                            .symbolRenderingMode(.hierarchical)
                         ForEach(chartLearningEvents.suffix(6).reversed()) { event in
                             HStack(alignment: .top, spacing: 9) {
                                 Image(systemName: eventIcon(event))
-                                    .foregroundStyle(eventColor(event))
+                                    .symbolRenderingMode(.hierarchical)
+                                    .foregroundStyle(AppPalette.textColor(for: eventColor(event)))
                                     .frame(width: 18)
+                                    .accessibilityHidden(true)
                                 VStack(alignment: .leading, spacing: 2) {
                                     HStack {
                                         Text(event.title.localized)
@@ -850,18 +1147,18 @@ struct DashboardView: View {
                                         Spacer()
                                         Text(event.timestamp, style: .time)
                                             .font(.caption2.monospacedDigit())
-                                            .foregroundStyle(.tertiary)
+                                            .foregroundStyle(AppPalette.secondaryText)
                                     }
                                     Text(event.localizedDetail)
                                         .font(.caption2)
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(AppPalette.secondaryText)
                                 }
                             }
                             .padding(.vertical, 3)
                         }
                     }
                     .padding(12)
-                    .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
+                    .background(AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 12))
                 }
 
                 Divider()
@@ -877,210 +1174,64 @@ struct DashboardView: View {
         .scrollEdgeEffectStyle(.hard, for: .top)
     }
 
-    // MARK: - Integrated Liquid Glass Header
-
-    private var integratedHeader: some View {
-        HStack(spacing: 12) {
-            // Space for macOS traffic light window buttons (red / yellow / green)
-            Spacer()
-                .frame(width: 68)
-
-            // Brand & Hardware Badge
-            HStack(spacing: 8) {
-                ZStack {
-                    Circle()
-                        .fill(.cyan.opacity(0.18))
-                    Image(systemName: "fan.fill")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.cyan)
-                }
-                .frame(width: 24, height: 24)
-
-                Text("Ventilador macOS")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.primary)
-
-                HStack(spacing: 3) {
-                    Image(systemName: "cpu")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(.purple)
-                    Text(" \(monitor.compatibility.chipGeneration.rawValue)")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(.ultraThinMaterial, in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                )
+    private func historyInspectionReadout(_ inspection: HistoryChartInspection) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text((selectedHistoryDate == nil ? "Última lectura" : "Lectura seleccionada").localized)
+                    .font(.caption.weight(.semibold))
+                Text(inspection.timestamp, format: .dateTime.month(.abbreviated).day().hour().minute().second())
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(AppPalette.secondaryText)
             }
-
-            Spacer()
-
-            // Center Status & Thermal Pill
-            HStack(spacing: 10) {
-                HStack(spacing: 5) {
-                    Circle()
-                        .fill(monitor.isConnected ? Color.green : Color.orange)
-                        .frame(width: 6, height: 6)
-                        .shadow(color: (monitor.isConnected ? Color.green : Color.orange).opacity(0.6), radius: 3)
-                    Text(monitor.isConnected ? "SMC conectado".localized : "Solo lectura".localized)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-
-                Text("•")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-
-                HStack(spacing: 4) {
-                    Image(systemName: "thermometer.medium")
-                        .font(.caption2)
-                        .foregroundStyle(tempColor(maxTemperature))
-                    Text(String(format: "%.1f °C", maxTemperature))
-                        .font(.caption2.weight(.semibold))
-                        .monospacedDigit()
-                }
-
-                Text("•")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-
-                HStack(spacing: 4) {
-                    Image(systemName: "sparkles")
-                        .font(.caption2)
-                        .foregroundStyle(.purple)
-                    Text(monitor.profileStore.selectedProfile?.name.localized ?? "Adaptativo".localized)
-                        .font(.caption2.weight(.semibold))
-                }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 16) { historyInspectionValues(inspection) }
+                VStack(alignment: .leading, spacing: 4) { historyInspectionValues(inspection) }
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 5)
-            .background(.ultraThinMaterial, in: Capsule())
-            .overlay(
-                Capsule()
-                    .strokeBorder(LinearGradient(
-                        colors: [.white.opacity(0.25), .white.opacity(0.05)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ), lineWidth: 0.8)
-            )
-            .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
-
-            Spacer()
-
-            // Right Actions: Profiles Dropdown Menu & Settings Button
-            HStack(spacing: 8) {
-                Menu {
-                    Text("Perfil Térmico Activo".localized)
-                    Divider()
-                    Text("Inteligente".localized)
-                    ForEach(monitor.profileStore.adaptiveProfiles) { profile in
-                        Button {
-                            monitor.activateProfile(profile)
-                        } label: {
-                            HStack {
-                                Text(profile.name.localized)
-                                if monitor.profileStore.selectedProfileID == profile.id {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                    if !monitor.profileStore.fixedSpeedProfiles.isEmpty {
-                        Divider()
-                        Text("Manual".localized)
-                        ForEach(monitor.profileStore.fixedSpeedProfiles) { profile in
-                            Button {
-                                monitor.activateProfile(profile)
-                            } label: {
-                                HStack {
-                                    Text(profile.name.localized)
-                                    if let fixedRPM = profile.fixedSpeedRPM {
-                                        Text("(\(fixedRPM) RPM)")
-                                    }
-                                    if monitor.profileStore.selectedProfileID == profile.id {
-                                        Image(systemName: "checkmark")
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "slider.horizontal.3")
-                            .font(.system(size: 11, weight: .semibold))
-                        Text(monitor.profileStore.selectedProfile?.name.localized ?? "Perfil".localized)
-                            .font(.caption.weight(.medium))
-                    }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .overlay(
-                        Capsule()
-                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.5)
-                    )
-                }
-                .buttonStyle(.plain)
-
-                if !monitor.canControlFans {
-                    Button {
-                        if monitor.hasAcceptedCurrentAgreement {
-                            monitor.installPrivilegedHelper()
-                        } else {
-                            showUserAgreement = true
-                        }
-                    } label: {
-                        Label("Autorizar".localized, systemImage: "lock.shield")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
-                }
-
-                Button {
-                    openSettings()
-                } label: {
-                    Image(systemName: "gearshape.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .background(.ultraThinMaterial, in: Circle())
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color.white.opacity(0.15), lineWidth: 0.5)
-                        )
-                }
-                .buttonStyle(.plain)
-                .help("Abrir ajustes".localized)
-            }
-            .padding(.trailing, 14)
         }
-        .padding(.top, 12)
-        .padding(.bottom, 10)
-        .background(.ultraThinMaterial.opacity(0.92))
-        .overlay(alignment: .bottom) {
-            Rectangle()
-                .fill(Color.white.opacity(0.06))
-                .frame(height: 1)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .combine)
+    }
+
+    private func historyChartOverlay(proxy: ChartProxy, points: [TemperatureDataPoint]) -> some View {
+        GeometryReader { geometry in
+            let select: (CGPoint) -> Void = { location in
+                guard let anchor = proxy.plotFrame else { return }
+                let plot = geometry[anchor]
+                guard plot.contains(location) else {
+                    selectedHistoryDate = nil
+                    return
+                }
+                let date: Date? = proxy.value(atX: location.x - plot.minX)
+                selectedHistoryDate = HistoryChartInspection.nearest(to: date, in: points)?.timestamp
+            }
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { select($0.location) })
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        select(location)
+                    case .ended:
+                        selectedHistoryDate = nil
+                    }
+                }
+        }
+        .accessibilityHidden(true)
+    }
+
+    private func historyInspectionValues(_ inspection: HistoryChartInspection) -> some View {
+        ForEach(inspection.readings) { point in
+            Text("\(sensorName(for: point.sensorId)): \(String(format: "%.1f °C", point.temperature))")
+                .font(.caption.monospacedDigit())
+                .fixedSize(horizontal: true, vertical: false)
         }
     }
 
     // MARK: - Data and actions
 
-    private var controlAlertBinding: Binding<Bool> {
-        Binding(
-            get: { monitor.controlErrorMessage != nil },
-            set: { if !$0 { monitor.controlErrorMessage = nil } }
-        )
-    }
-
-    private var filteredSensors: [TemperatureSensor] {
-        guard let selectedSensorCategory else { return monitor.sensors }
-        return monitor.sensors.filter { $0.category == selectedSensorCategory }
-    }
+    private var isSearchingSensors: Bool { !SensorBrowserQuery(sensorSearch).isEmpty }
 
     private var chartHistory: [TemperatureDataPoint] {
         let cutoff = Date().addingTimeInterval(-historyWindow.interval)
@@ -1099,20 +1250,6 @@ struct DashboardView: View {
         return monitor.learningEngine.recentEvents.filter { $0.timestamp >= cutoff }
     }
 
-    private var maxTemperature: Double {
-        chartHistory.map(\.temperature).max() ?? monitor.maxTemperature
-    }
-
-    private var historyAccessibilitySummary: String {
-        let minimum = chartHistory.map(\.temperature).min() ?? monitor.compositeTemperature
-        return "Intervalo %@ · mínimo %@ °C · pico %@ °C · %d eventos inteligentes".localized(
-            historyWindow.label,
-            String(format: "%.1f", minimum),
-            String(format: "%.1f", maxTemperature),
-            chartLearningEvents.count
-        )
-    }
-
     private func rpmSeriesName(_ id: String) -> String {
         id == "rpm.target" ? "RPM objetivo".localized : "RPM real".localized
     }
@@ -1128,16 +1265,17 @@ struct DashboardView: View {
 
     private func eventColor(_ event: LearningTimelineEvent) -> Color {
         switch event.kind {
-        case .observation: .green
-        case .prediction: .purple
-        case .control: .cyan
-        case .recovery: .orange
+        case .observation, .prediction, .control: theme.accent
+        case .recovery: AppPalette.warningText
         }
     }
 
     private var panelStatusText: String {
+        if monitor.isUsingSimulatedTelemetry { return "Vista previa: datos simulados".localized }
         switch selectedTab {
-        case .sensors: return "\(monitor.sensors.count) \("sensores activos".localized)"
+        case .sensors:
+            let count = monitor.freshSensors.filter(\.isHardwareChannel).count
+            return (count == 1 ? "%d lectura activa" : "%d lecturas activas").localized(count)
         case .history: return "Actualización en tiempo real".localized
         case .physical: return "Arquitectura térmica".localized
         }
@@ -1152,16 +1290,29 @@ struct DashboardView: View {
     }
 
     private var availableStatusCategories: [SensorCategory] {
-        // Keep the summary geometry stable between Mac models. Missing SMC
-        // channels stay visible as explicit placeholders instead of collapsing
-        // a column and shifting every card.
-        [.cpu, .gpu, .ssd, .battery]
+        var categories: [SensorCategory] = [.cpu, .gpu]
+        if monitor.representativeTemperature(for: .memory) != nil {
+            categories.append(.memory)
+        }
+        if monitor.representativeTemperature(for: .ssd) != nil {
+            categories.append(.ssd)
+        }
+        if monitor.representativeTemperature(for: .battery) != nil {
+            categories.append(.battery)
+        }
+        return categories
     }
 
     private var availableSensorCategories: [SensorCategory] {
         SensorCategory.allCases.filter { category in
-            monitor.sensors.contains { $0.category == category }
+            monitor.sensors.contains { $0.isHardwareChannel && $0.category == category }
         }
+    }
+
+    private func normalizeSelectedSensorCategory() {
+        guard let selectedSensorCategory,
+              !availableSensorCategories.contains(selectedSensorCategory) else { return }
+        self.selectedSensorCategory = nil
     }
 
     private func sensorName(for id: String) -> String {
@@ -1170,90 +1321,9 @@ struct DashboardView: View {
         return monitor.sensors.first(where: { $0.id == id })?.name ?? id
     }
 
-    private func tempColor(_ temp: Double) -> Color {
-        switch temp {
-        case ..<50: .blue
-        case 50..<70: .green
-        case 70..<85: .orange
-        default: .red
-        }
-    }
-
-    private func applyPreset(_ preset: DeckPreset) {
-        switch preset {
-        case .automatic:
-            for fan in monitor.fans { monitor.setFanMode(fan.id, mode: .auto) }
-        case .smart:
-            selectProfile(named: "Equilibrado")
-            monitor.activateSmartMode()
-        case .gamer:
-            selectProfile(named: "Gamer")
-            monitor.activateSmartMode()
-        case .silent:
-            selectProfile(named: "Silencioso")
-            monitor.activateSmartMode()
-        case .performance:
-            selectProfile(named: "Rendimiento")
-            monitor.activateSmartMode()
-        case .maximum:
-            applyManualPercentage(1)
-        }
-    }
-
-    private func applyManualPercentage(_ percentage: Double) {
-        for fan in monitor.fans {
-            let rpm = fan.minimumRPM + (fan.maximumRPM - fan.minimumRPM) * percentage
-            monitor.setFanTargetRPM(fan.id, rpm: rpm)
-        }
-    }
-
-    private func isPresetActive(_ preset: DeckPreset) -> Bool {
-        guard !monitor.fans.isEmpty else { return false }
-        switch preset {
-        case .automatic:
-            return monitor.fans.allSatisfy { $0.mode == .auto }
-        case .smart:
-            guard let profile = monitor.profileStore.selectedProfile else { return false }
-            return monitor.fans.allSatisfy { $0.mode == .smart || $0.mode == .gamer } &&
-                profile.fixedSpeedRPM == nil &&
-                !["Silencioso", "Rendimiento", "Gamer"].contains(profile.name)
-        case .gamer:
-            return monitor.fans.allSatisfy { $0.mode == .smart || $0.mode == .gamer } &&
-                monitor.profileStore.selectedProfile?.name == "Gamer"
-        case .silent:
-            return monitor.fans.allSatisfy { $0.mode == .smart || $0.mode == .gamer } &&
-                monitor.profileStore.selectedProfile?.name == "Silencioso"
-        case .performance:
-            return monitor.fans.allSatisfy { $0.mode == .smart || $0.mode == .gamer } &&
-                monitor.profileStore.selectedProfile?.name == "Rendimiento"
-        case .maximum:
-            return manualTargetFraction >= 0.95
-        }
-    }
-
-    private func selectProfile(named name: String) {
-        if let profile = monitor.profileStore.profiles.first(where: { $0.name == name }) {
-            monitor.profileStore.selectedProfileID = profile.id
-        }
-    }
-
-    private var manualTargetFraction: Double {
-        let manualFans = monitor.fans.filter { $0.mode == .manual }
-        guard manualFans.count == monitor.fans.count, !manualFans.isEmpty else { return -1 }
-        let fractions = manualFans.map { fan -> Double in
-            guard fan.maximumRPM > fan.minimumRPM else { return 0 }
-            return ((fan.targetRPM ?? fan.actualRPM) - fan.minimumRPM) / (fan.maximumRPM - fan.minimumRPM)
-        }
-        return fractions.reduce(0, +) / Double(fractions.count)
-    }
 
     private func temperatureColor(_ temperature: Double) -> Color {
-        switch temperature {
-        case ..<55: .green
-        case ..<75: .yellow
-        case ..<88: .orange
-        default: .red
-        }
+        SensorVisualPolicy.temperatureTextColor(for: temperature)
     }
 
     private func headroomColor(_ fraction: Double) -> Color {
@@ -1276,26 +1346,49 @@ struct DashboardView: View {
 
 // MARK: - Supporting views
 
-private struct ThermalContributorCard: View {
+private struct DeckAmbientBackground: View {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    var body: some View {
+        Group {
+            if reduceTransparency {
+                AppPalette.canvas
+            } else {
+                VisualEffectView(material: .underWindowBackground, blendingMode: .behindWindow)
+                    .overlay(AppPalette.canvas.opacity(0.94))
+            }
+        }
+        .ignoresSafeArea()
+    }
+}
+
+struct ThermalContributorCard: View {
+    @Environment(\.appTheme) private var theme
     @ObservedObject var monitor: ProcessMonitorService
 
     private var accentColor: Color {
-        monitor.heavyProcessDetected ? .orange : .cyan
+        theme.accent
     }
 
     var body: some View {
         HStack(alignment: .top, spacing: 11) {
             Image(systemName: monitor.heavyProcessDetected ? "flame.fill" : "waveform.path.ecg")
                 .font(.system(size: 15, weight: .semibold))
+                .symbolRenderingMode(.hierarchical)
                 .foregroundStyle(accentColor)
                 .frame(width: 24, height: 24)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text("Fuentes de carga".localized)
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
 
-                if monitor.thermalContributors.isEmpty {
+                if !monitor.isEnabled {
+                    Text("Monitoreo de apps desactivado".localized)
+                        .font(.subheadline)
+                        .foregroundStyle(AppPalette.secondaryText)
+                } else if monitor.thermalContributors.isEmpty {
                     Text("Sin carga relevante".localized)
                         .font(.subheadline.weight(.medium))
                 } else {
@@ -1305,64 +1398,65 @@ private struct ThermalContributorCard: View {
                                 .font(.subheadline.weight(.medium))
                                 .lineLimit(1)
                             Spacer()
-                            Text("%d %% CPU".localized(Int((contributor.cpuFraction * 100).rounded())))
-                                .font(.caption.weight(.semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(
-                                    monitor.heavyProcessDetected &&
-                                        monitor.detectedProcessName == contributor.name
-                                        ? .orange
-                                        : .secondary
-                                )
+                            VStack(alignment: .trailing, spacing: 1) {
+                                Text("%d %% CPU".localized(Int((contributor.cpuFraction * 100).rounded())))
+                                    .font(.caption.weight(.semibold))
+                                    .monospacedDigit()
+                                HStack(spacing: 4) {
+                                    Text("%@ MiB".localized(String(format: "%.0f", contributor.residentMemoryMB)))
+                                    if contributor.likelyGPUWorkload {
+                                        Image(systemName: "square.stack.3d.up.fill")
+                                            .symbolRenderingMode(.hierarchical)
+                                            .help("Posible trabajo Metal/GPU (inferido)".localized)
+                                            .accessibilityHidden(true)
+                                    }
+                                }
+                                .font(.caption2)
+                            }
+                            .foregroundStyle(
+                                monitor.heavyProcessDetected &&
+                                    monitor.detectedProcessName == contributor.name
+                                    ? AppPalette.warningText
+                                    : AppPalette.secondaryText
+                            )
                         }
+                        .accessibilityElement(children: .combine)
+                        .accessibilityLabel("\(contributor.name): \(Int((contributor.cpuFraction * 100).rounded()))% CPU, \(String(format: "%.0f", contributor.residentMemoryMB)) MiB\(contributor.likelyGPUWorkload ? ", \("Posible trabajo Metal/GPU (inferido)".localized)" : "")")
                     }
                 }
             }
         }
+        // Expand before applying the container surface so the material follows
+        // the full width of the control deck instead of remaining intrinsic.
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
-        .glassEffect(
-            .regular.tint(accentColor.opacity(monitor.heavyProcessDetected ? 0.12 : 0.05)),
-            in: RoundedRectangle(cornerRadius: 15, style: .continuous)
+        .background(
+            AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
         )
-        .help("Mide el uso real de CPU de cada app y sus procesos auxiliares.".localized)
-    }
-}
-
-private struct DeckAmbientBackground: View {
-    var body: some View {
-        ZStack {
-            Color(nsColor: .windowBackgroundColor)
-            RadialGradient(
-                colors: [.cyan.opacity(0.10), .clear],
-                center: .topLeading,
-                startRadius: 0,
-                endRadius: 650
-            )
-            RadialGradient(
-                colors: [.purple.opacity(0.08), .clear],
-                center: .bottomTrailing,
-                startRadius: 0,
-                endRadius: 720
-            )
-        }
-        .ignoresSafeArea()
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(AppPalette.separator, lineWidth: 1)
+        )
+        .help("CPU por árbol de procesos: 100 % equivale a un núcleo y puede superarse. Memoria residente en MiB; puede incluir páginas compartidas. La posible carga GPU se infiere por identidad de la app; no es un porcentaje medido.".localized)
     }
 }
 
 private struct ThermalSummaryGlassCard: View {
+    @Environment(\.appTheme) private var theme
     let category: SensorCategory
     let value: Double?
+    @State private var isHovered = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Image(systemName: category.systemImage)
                     .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(category.accentColor)
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(theme.accent)
+                    .accessibilityHidden(true)
                 Spacer()
-                Circle()
-                    .fill(value == nil ? Color.secondary : Color.green)
-                    .frame(width: 6, height: 6)
             }
 
             if let value {
@@ -1373,12 +1467,12 @@ private struct ThermalSummaryGlassCard: View {
                         .contentTransition(.numericText(value: value))
                     Text("°C")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(AppPalette.secondaryText)
                 }
             } else {
                 Text(category == .ssd ? "No expuesto".localized : "—")
                     .font(category == .ssd ? .caption.weight(.semibold) : .title2.weight(.bold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
                     .help(
                         category == .ssd
                             ? "Este Mac no publica un sensor SSD accesible mediante SMC; no es una falla de la unidad.".localized
@@ -1388,12 +1482,25 @@ private struct ThermalSummaryGlassCard: View {
 
             Text(category.displayName)
                 .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(AppPalette.secondaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
         }
         .padding(14)
         .frame(maxWidth: .infinity, minHeight: 88, alignment: .leading)
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(
+            isHovered ? AppPalette.insetSurface : AppPalette.surface,
+            in: RoundedRectangle(cornerRadius: 20, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .strokeBorder(isHovered ? theme.accent : AppPalette.separator, lineWidth: 1)
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .onHover { isHovered = $0 }
+        .animation(.easeInOut(duration: 0.18), value: isHovered)
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(category.displayName): \(value.map { String(format: "%.1f °C", $0) } ?? (category == .ssd ? "No expuesto".localized : "No disponible".localized))")
         .accessibilityHint(
             category == .ssd && value == nil
                 ? "Este modelo de Mac no expone temperatura SSD a aplicaciones.".localized
@@ -1403,38 +1510,155 @@ private struct ThermalSummaryGlassCard: View {
 }
 
 private struct SensorTelemetryRow: View {
+    @Environment(\.appTheme) private var theme
     let sensor: TemperatureSensor
+    let isFresh: Bool
+    @State private var isHovered = false
 
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: sensor.icon)
-                .foregroundStyle(sensor.category.accentColor)
+                .symbolRenderingMode(.hierarchical)
+                .foregroundStyle(theme.accent)
                 .frame(width: 18)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(sensor.name)
                     .font(.subheadline.weight(.medium))
                     .lineLimit(1)
-                Text(sensor.category.displayName)
+                Text("\(sensor.origin.displayName.localized) · \(sensor.id)")
                     .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(AppPalette.secondaryText)
+                    .textSelection(.enabled)
+            }
+
+            if !isFresh {
+                Text("Sin señal reciente".localized)
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(AppPalette.warningText)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(.orange.opacity(0.12), in: Capsule())
             }
 
             Spacer(minLength: 16)
 
-            ProgressView(value: min(max(sensor.temperature / 100, 0), 1))
-                .tint(sensor.temperatureColor)
+            ProgressView(value: isFresh ? min(max(sensor.temperature / 100, 0), 1) : 0)
+                .tint(isFresh ? sensor.temperatureColor : .secondary)
                 .frame(maxWidth: 180)
+                .accessibilityHidden(true)
 
-            Text(sensor.formattedTemperature)
+            Text(isFresh ? sensor.formattedTemperature : "—")
                 .font(.subheadline.weight(.bold))
                 .monospacedDigit()
-                .foregroundStyle(sensor.temperatureColor)
+                .foregroundStyle(isFresh ? SensorVisualPolicy.temperatureTextColor(for: sensor.temperature) : AppPalette.secondaryText)
                 .frame(width: 64, alignment: .trailing)
         }
         .padding(.horizontal, 11)
         .padding(.vertical, 8)
-        .background(Color.primary.opacity(0.025), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(isHovered ? theme.subtleFill : AppPalette.insetSurface, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .onHover { isHovered = $0 }
+        .animation(.easeInOut(duration: 0.15), value: isHovered)
+        .help("%@ · %@ · %@ · %@".localized(sensor.origin.displayName.localized, sensor.id, sensor.category.displayName, isFresh ? sensor.formattedTemperature : "Sin señal".localized))
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(sensor.name), \(sensor.origin.displayName.localized), \(sensor.id): \(isFresh ? sensor.formattedTemperature : "Sin señal reciente".localized)")
+    }
+}
+
+private struct CategorySensorsCardView: View {
+    @Environment(\.appTheme) private var theme
+    let group: DashboardView.CategorySensorGroup
+    let isCollapsed: Bool
+    let peakColor: Color
+    let isFresh: (String) -> Bool
+    let onToggle: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            headerButton
+
+            if !isCollapsed {
+                sensorList
+            }
+        }
+        .background(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .fill(AppPalette.insetSurface)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(AppPalette.separator.opacity(0.4), lineWidth: 1)
+        )
+    }
+
+    private var headerButton: some View {
+        Button {
+            onToggle()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: group.category.systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 18)
+
+                Text(group.category.displayName)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.primary)
+
+                Text((group.sensors.count == 1 ? "%d canal" : "%d canales").localized(group.sensors.count))
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AppPalette.secondaryText)
+                    .help("Los canales de SMC e IOHID pueden referirse al mismo componente; no son un recuento de sensores físicos únicos.".localized)
+
+                Spacer()
+
+                if group.peakTemperature > 0 {
+                    peakBadge
+                }
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(AppPalette.secondaryText)
+                    .rotationEffect(.degrees(isCollapsed ? 0 : 90))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var peakBadge: some View {
+        HStack(spacing: 3) {
+            Text("Pico:".localized)
+                .font(.caption2)
+                .foregroundStyle(AppPalette.secondaryText)
+            Text(String(format: "%.1f°C", group.peakTemperature))
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(peakColor)
+        }
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(
+            Capsule()
+                .fill(peakColor.opacity(0.12))
+        )
+    }
+
+    private var sensorList: some View {
+        VStack(spacing: 2) {
+            ForEach(group.sensors) { sensor in
+                SensorTelemetryRow(
+                    sensor: sensor,
+                    isFresh: isFresh(sensor.id)
+                )
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.bottom, 8)
+        .transition(.opacity.combined(with: .move(edge: .top)))
     }
 }

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <strong>Código de esta rama · versión 3.3.4 · build 334 · macOS 27 Golden Gate · Apple Silicon arm64</strong>
+  <strong>Versión 8.6.0 · build 860 · macOS 27 Golden Gate · Apple Silicon arm64</strong>
 </p>
 
 <p align="center">
@@ -21,9 +21,11 @@
   <a href="LICENSE"><img alt="Licencia MIT" src="https://img.shields.io/badge/licencia-MIT-green"></a>
 </p>
 
-Creada por **Diego Verdezoto**, del **Team STAT**. Compilación fechada el **21 de agosto de 2026**.
+Creada por **Diego Verdezoto**, del **Team STAT**. Las mejoras de esta versión se describen en [CHANGELOG.md](CHANGELOG.md).
 
-Ventilador macOS es una utilidad nativa de barra de menús con motor de Inteligencia Artificial On-Device (Red Neuronal MLP + Clasificador Autónomo de Cargas). Puede funcionar únicamente como monitor o, con autorización explícita, controlar cada ventilador dentro de los límites físicos informados por el SMC. Su prioridad es conservar la capacidad de volver a **Automático**, el modo administrado por macOS.
+La versión 8.6.0 mejora el pronóstico térmico, el registro de subidas rápidas y la accesibilidad en la barra de menús. Los avisos de control se muestran dentro del menú y del panel.
+
+Ventilador macOS es una utilidad nativa de barra de menús con un motor de Inteligencia térmica local (Red Neuronal MLP + Clasificador Autónomo de Cargas). Todo se procesa en el Mac. Puede funcionar únicamente como monitor o, con autorización explícita, controlar cada ventilador dentro de los límites físicos informados por el SMC. Su prioridad es conservar la capacidad de volver a **Automático**, el modo administrado por macOS.
 
 ## Capturas
 
@@ -66,29 +68,9 @@ Capturas de la app en Apple Silicon. [Ver la publicación 8.6.0](https://github.
 
 </details>
 
-### Demostración de Ventilador macOS 3.3.4
-
-#### Panel térmico y mapa físico
-
-![Panel térmico de Ventilador macOS 3.3.4](Assets/Media/Reddit/ventilador-3.3.4-hero.png)
-
-#### Sensores, historial y aprendizaje local
-
-| Sensores disponibles | Historial verificable |
-|---|---|
-| ![Explorador de sensores](Assets/Media/Reddit/ventilador-3.3.4-sensors.png) | ![Historial térmico y RPM](Assets/Media/Reddit/ventilador-3.3.4-history.png) |
-
-<p align="center"><img src="Assets/Media/Reddit/ventilador-3.3.4-learning.png" width="560" alt="Motor inteligente local con memoria protegida, regresión y PID"></p>
-
-#### Video de 14 segundos
-
-[![Reproducir demostración de Ventilador macOS 3.3.4](Assets/Media/Reddit/ventilador-3.3.4-hero.png)](Assets/Media/Reddit/ventilador-3.3.4-demo.mp4)
-
-Las imágenes y el video se generaron con `--ui-preview`: muestran la interfaz real con datos sintéticos deterministas. El modo de demostración no abre el SMC, no consulta procesos activos y no carga el aprendizaje personal del usuario.
-
 ## Compatibilidad
 
-La versión 3.3.4 se compila para **Apple Silicon arm64** y requiere **macOS 27 Golden Gate**. No se publica compatibilidad con Intel ni con versiones anteriores de macOS.
+La versión 8.6.0 se compila para **Apple Silicon arm64** y requiere **macOS 27 Golden Gate**.
 
 El código reconoce MacBook Neo con A18 Pro, la serie M y variantes Pro, Max y Ultra. Se adapta al número de ventiladores, sus RPM mínimas/máximas y los sensores válidos encontrados. Esto contempla MacBook, MacBook Air, MacBook Pro de 13/14/16 pulgadas, iMac, Mac mini, Mac Studio y Mac Pro con Apple Silicon.
 
@@ -100,6 +82,10 @@ Consulta la matriz y el alcance exacto en [COMPATIBILITY.md](COMPATIBILITY.md).
 
 | Función | Qué aporta |
 |---|---|
+| Curva Hermite Spline | Interpolación S-Curve ($3u^2 - 2u^3$) para transiciones acústicas suaves anti-hunting y sugerencia asistida por IA de rangos térmicos. |
+| Perfiles de energía | Permiten elegir una curva para batería y otra para corriente mientras el control de la app está activo. No sacan al equipo de Automático. |
+| Diagnóstico y batería | Prueba acotada de respuesta RPM y salud de batería informada por macOS. No estima desgaste mecánico ni meses de vida útil. |
+| Barra de menús | Temperatura y RPM configurables, con acceso a los modos sin abrir el panel. El inicio automático permanece en la barra de menús. |
 | Reserva térmica | Estima el margen restante antes de una zona crítica; no representa batería ni uso de CPU. |
 | Punto más caliente | Conserva la máxima lectura válida y gobierna las protecciones para que una media no oculte un núcleo caliente. |
 | Temperatura compuesta | Resume el estado térmico general mediante categorías disponibles y ponderación dinámica. |
@@ -109,6 +95,10 @@ Consulta la matriz y el alcance exacto en [COMPATIBILITY.md](COMPATIBILITY.md).
 | Mapa físico | Representa los componentes disponibles sin inventar sensores ausentes ni alterar la distribución principal. |
 | Fuentes de carga | Detecta procesos demandantes y procesos hijo de CrossOver, Wine, Whisky y Porting Kit usando métricas locales. |
 | Cambio corriente/batería | Restaura temporalmente Automático y pausa el tráfico SMC mientras macOS estabiliza CPU, GPU y pantalla. |
+| Seguridad por sensor | Exige frescura independiente de CPU/GPU y excluye datos vencidos; ambiente o batería no pueden validar una decisión de control. |
+| Evaluación shadow | Compara en paralelo una política candidata sin escribirla al hardware y activa respaldo conservador ante error, oscilación o calor sostenido. |
+| Calibración del Mac | Ajusta preventivamente la respuesta a la familia del equipo, ambiente, historial y número real de ventiladores. |
+| Inteligencia térmica local | Evalúa la señal de sensores, calibra el equipo y compara ajustes en sombra antes de aplicar una respuesta acotada con arquitectura nativa Swift 6. |
 
 La app consulta un catálogo de claves SMC conocidas. No promete descubrir cada sensor físico posible: el firmware, el modelo y macOS determinan cuáles claves existen y si su lectura es fiable.
 
@@ -117,6 +107,7 @@ La app consulta un catálogo de claves SMC conocidas. No promete descubrir cada 
 - Desde **88 °C**, el control acelera la subida de ventiladores.
 - Desde **95 °C**, omite la rampa acústica normal y puede elevar temporalmente un objetivo manual insuficiente.
 - Una emergencia térmica prevalece sobre preferencias acústicas o de batería.
+- Si CPU o GPU dejan de entregar una señal reciente, el helper vuelve a Automático y la app bloquea nuevas escrituras hasta la recuperación.
 - Los valores son estimaciones técnicas; no sustituyen los mecanismos térmicos de Apple ni un diagnóstico de servicio.
 
 ## Modos de funcionamiento
@@ -124,34 +115,36 @@ La app consulta un catálogo de claves SMC conocidas. No promete descubrir cada 
 | Modo | Comportamiento |
 |---|---|
 | **Automático** | macOS y el firmware conservan el control; la app solo observa. |
-| **Inteligente** | Un motor estadístico local adapta la respuesta a temperatura, tendencia, RPM, procesos, fuente de alimentación y sesiones anteriores. |
-| **Silencioso** | Prioriza menor ruido durante carga ligera sin desactivar las protecciones. |
-| **Equilibrado** | Balancea temperatura, consumo y acústica para uso cotidiano. |
-| **Rendimiento / Gaming** | Anticipa refrigeración para juegos, CrossOver, 3D, renderizado, exportación o compilaciones largas. |
+| **Inteligente** | Un único motor local integra silencio, equilibrio y rendimiento gaming. Ajusta la respuesta a temperatura, tendencia, RPM, procesos, fuente de alimentación y sesiones anteriores. |
 | **Manual** | Permite fijar RPM o perfiles independientes dentro del rango físico; por ejemplo, 3000 RPM o el 50 % del rango disponible. |
 
-El 50 % es un ejemplo, no un máximo artificial. El firmware puede ignorar o reemplazar una orden para proteger el equipo.
+El 50 % es un ejemplo, no un máximo artificial. El firmware puede ignorar o reemplazar una orden para proteger el equipo. Inteligente mantiene al menos las RPM mínimas físicas durante el control: que un ventilador gire no implica que la app esté consumiendo mucha CPU. Automático permite a macOS decidir si puede detenerlo.
 
-## Aprendizaje local
+En la primera apertura explícita del panel se ofrece un recorrido opcional de cinco pasos. Explica los modos, las temperaturas, el aprendizaje y el diagnóstico con un selector de ejemplo que no cambia el hardware. Puede omitirse y volver a abrirse desde **Ayuda** o **Ajustes → Acerca de → Recorrido de bienvenida**. Los ajustes avanzados de fuentes térmicas quedan plegados: seleccionan la temperatura que guía la respuesta, no una conexión física entre un ventilador y la CPU o la GPU. La paleta ofrece un solo rojo y un rosa; las preferencias anteriores migran automáticamente.
 
-El modo Inteligente no es una IA generativa ni usa la nube. Aprende de observaciones térmicas locales suficientes, calcula una prerrefrigeración y ajusta gradualmente el controlador. El modelo se guarda de forma atómica, mantiene una copia anterior y muestra observaciones, predicciones y decisiones aplicadas. Los perfiles, reglas, historial y aprendizaje permanecen en:
+## Inteligencia local
+
+El motor local compara sus predicciones con una referencia calculada sobre las mismas ventanas. Los resultados se muestran con su cantidad de muestras; la evaluación de precisión se distingue de la calidad de refrigeración.
+
+La evaluación de predicciones ofrece vistas de 24 horas y siete días, con registros SwiftData locales que comparan cada pronóstico guardado con los siguientes cinco minutos de lecturas. También inicia una evaluación con temperaturas altas o subidas rápidas aunque no detecte una app demandante. El pico estimado incluye la lectura inicial. Los informes pueden resumirse a petición con el modelo local de Apple Intelligence; el servicio selecciona únicamente frases construidas a partir de métricas validadas. Cuando el modelo de Apple no está disponible se ofrece el resumen de métricas. El control de ventiladores sigue siendo determinista.
+
+Core AI incluye una comparación en sombra con el modelo actual y verifica paridad numérica antes de medir latencia. El prototipo no sustituye Accelerate ni demuestra uso efectivo del Neural Engine o ahorro energético. El mantenimiento de los registros utiliza `NSBackgroundActivityScheduler` y se aplaza durante ahorro de energía, reposo o presión térmica.
+
+WidgetKit ofrece un widget de escritorio y controles de Automático e Inteligente mediante una acción nativa que se ejecuta en la app sin abrir ventanas. La app comprueba autorización, sensores y límites antes de aplicar el cambio. Los enlaces URL externos siguen abriendo una revisión explícita. Las acciones de App Intents y los perfiles indexados permiten usar Atajos y Spotlight. La Community Build ad-hoc ofrece los accesos a la app; la lectura de telemetría en widgets requiere una compilación Developer ID con App Group válido. La integración con Siri por entidades personalizadas sigue limitada por el problema documentado en macOS 27.3.
+
+El control del modo Inteligente no es generativo ni usa la nube. Aprende de observaciones térmicas locales suficientes, calcula una prerrefrigeración y ajusta gradualmente el controlador. La preferencia acústica permite sesgar el equilibrio sin cambiar de perfil. El modelo se guarda de forma atómica, mantiene una copia anterior y muestra observaciones, predicciones y decisiones aplicadas. Los perfiles manuales, historial y aprendizaje permanecen en:
 
 ```text
 ~/Library/Application Support/VentiladorMacOS/
 ```
 
+El aprendizaje global utiliza ventanas térmicas compartidas por las aplicaciones activas y cada aplicación conserva su propio perfil. Una ventana de cinco minutos necesita suficiente cobertura hasta su cierre. Las observaciones cortas mantienen su duración real. La madurez por número de muestras y la confianza ajustada por error se muestran por separado. El RMSE mide el error acumulado durante el entrenamiento.
+
 No hay cuentas, publicidad, analítica ni telemetría. La app no lee documentos, ventanas, teclado, cámara, audio ni contenido de juegos. Consulta [PRIVACY.md](PRIVACY.md).
 
-## Pruebas de uso declaradas
+## Validación de la versión 8.6.0
 
-Diego Verdezoto utilizó el perfil Inteligente en sesiones reales con Safari, Google Chrome, reproducción de video, multitarea y generación/revisión de código con ChatGPT y Codex. También declaró pruebas térmicas con CrossOver/Wine y estos juegos:
-
-- **Red Dead Redemption 2**.
-- **Grand Theft Auto V**.
-- **007 First Light**.
-- **Marvel’s Spider-Man: Miles Morales**.
-
-Estas son pruebas manuales del creador en su equipo de referencia; no certifican los juegos, CrossOver ni todos los modelos de Mac.
+La suite estándar pasó 602 pruebas, con 7 omitidas y cero fallos. En un MacBook Pro con M2 Pro y macOS 27.3 beta 2 se verificaron la lectura de sensores, el aumento de RPM de ambos ventiladores y el regreso a Automático al terminar el Auto Test. Consulta el alcance por equipo en [COMPATIBILITY.md](COMPATIBILITY.md).
 
 ## Seguridad
 
@@ -166,36 +159,39 @@ El monitoreo no requiere privilegios. El control opcional usa un daemon mínimo 
 
 La **Community Build** usa firma ad-hoc y no está notarizada por Apple. Consulta [SECURITY.md](SECURITY.md) e [INSTALL.md](INSTALL.md).
 
-## Idiomas: auditoría 3.3.4
+## Idiomas
 
 La app ofrece ocho selecciones principales: **español, inglés, chino simplificado, francés, alemán, portugués, italiano y japonés**, además de detección automática.
 
-El estado real no es uniforme: español es el idioma fuente; inglés cubre la interfaz principal y las funciones nuevas; los otros seis diccionarios usan fallback seguro a inglés para funciones recientes. Por tanto, la versión 3.3.4 **no se presenta como completamente traducida en los ocho idiomas**. Los detalles reproducibles están en [LOCALIZATION.md](LOCALIZATION.md).
+El estado real no es uniforme: español es el idioma fuente; inglés cubre la interfaz principal y las funciones nuevas; los otros seis diccionarios usan fallback seguro a inglés para funciones recientes. La cobertura y el comportamiento del idioma de respaldo se describen en [LOCALIZATION.md](LOCALIZATION.md).
 
 ## Ingeniería y calidad
 
-La compilación de referencia usa **Apple Swift 6.4**, modo Swift 6 y comprobación de concurrencia estricta completa con el SDK de macOS 27.
+La compilación de referencia usa **Apple Swift 6.4**, modo Swift 6 y comprobación de concurrencia estricta completa con el SDK de macOS 27.3.
 
 - SwiftUI, Charts, App Intents, Service Management, XPC e IOKit.
 - Actores y `@MainActor` para aislar hardware y estado de interfaz.
+- Inferencia neuronal acelerada por hardware nativo Apple Silicon (`Accelerate.framework` / `vDSP`).
 - Sondeo single-flight, cancelación en reposo y backoff acotado.
 - Persistencia atómica, recuperación de corrupción y archivos privados.
 - Cero paquetes de terceros.
-- **68 pruebas automatizadas**, incluidas regresiones de persistencia, recuperación, aislamiento de demostraciones, sondeo y reducción de historial.
+- Pruebas automatizadas de estabilidad térmica, recuperación XPC, persistencia, inferencia, descargas y seguridad de ventiladores. La comprobación completa añade benchmarks de Release y Thread Sanitizer. [Procedimiento de validación](CONTRIBUTING.md)
 
 ## Descargar e instalar
 
-Descarga `VentiladorMacOS-3.3.4-AppleSilicon.dmg` desde [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest), verifica el SHA-256 publicado y sigue [INSTALL.md](INSTALL.md). Debido a la firma ad-hoc, Gatekeeper pedirá aprobación manual la primera vez.
+La Community Build se distribuye como `VentiladorMacOS-8.6.0-AppleSilicon.dmg` junto a `SHA256SUMS.txt`. La primera apertura requiere aprobación manual de Gatekeeper. [Descargas](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest) · [Guía de instalación](INSTALL.md)
 
 ## Compilar desde el código fuente
 
-Requisitos: Mac Apple Silicon, macOS 27 Golden Gate, SDK de macOS 27 y Apple Swift 6.4.
+Requisitos: Mac Apple Silicon, macOS 27 o posterior, Xcode con SDK de macOS 27.3 o posterior y Apple Swift 6.4. La validación actual se realiza en macOS 27.3.
 
 ```sh
-swift test
 ./test_stability.sh standard
+./test_stability.sh performance
 ./build_dmg.sh
 ```
+
+El script de estabilidad selecciona Xcode completo y carga las macros de SwiftUI necesarias para las pruebas. El gate de calidad y sus herramientas se describen en [CONTRIBUTING.md](CONTRIBUTING.md).
 
 El repositorio no contiene certificados, claves privadas, credenciales ni información personal del equipo. Conserva únicamente la atribución pública a Diego Verdezoto y Team STAT.
 

@@ -1,21 +1,14 @@
 # Estado de localización
 
-Auditoría de Ventilador macOS **3.3.4**, revisada el **21 de agosto de 2026** sobre cadenas literales que llaman a `.localized`.
+Ventilador macOS **8.6.0** ofrece español, inglés, chino simplificado, francés, alemán, portugués, italiano y japonés.
 
-| Idioma | Seleccionable | Cobertura directa auditada |
-|---|---:|---:|
-| Español | Sí | Idioma fuente; las cadenas sin sustitución ya están en español |
-| Inglés | Sí | Interfaz principal y funciones nuevas cubiertas; auditoría cuantitativa completa pendiente |
-| Chino simplificado | Sí | 102 de 234 (43,6 %) |
-| Francés | Sí | 101 de 234 (43,2 %) |
-| Alemán | Sí | 101 de 234 (43,2 %) |
-| Portugués | Sí | 101 de 234 (43,2 %) |
-| Italiano | Sí | 102 de 234 (43,6 %) |
-| Japonés | Sí | 102 de 234 (43,6 %) |
+Español es el idioma fuente. Inglés cubre la interfaz principal y funciones como la evaluación de predicciones, los informes locales, el diagnóstico y el recorrido de bienvenida. Los otros seis idiomas tienen cobertura parcial. El resumen de métricas se genera en español o inglés según el idioma de la interfaz.
+
+La extensión WidgetKit y las acciones del sistema usan recursos localizables nativos. Su revisión visual completa en los ocho idiomas está pendiente.
 
 La selección **Automático** sigue el idioma principal de macOS y usa inglés cuando el sistema no pertenece a la lista.
 
-## Fallback
+## Idioma de respaldo
 
 - Español usa la propia clave fuente si no requiere corrección.
 - Los demás idiomas consultan su diccionario y después inglés.
@@ -30,4 +23,4 @@ Esto evita textos vacíos, pero puede producir una interfaz parcialmente mixta. 
 3. Prueba visual de truncamiento en las vistas principales.
 4. Prueba funcional del selector y del fallback.
 
-Las cifras pueden cambiar al añadir interfaz; deben recalcularse antes de cada publicación.
+La revisión estática compara las claves literales únicas que llaman a `.localized` con cada diccionario. La evaluación visual y funcional debe hacerse sobre la compilación que se va a publicar.
