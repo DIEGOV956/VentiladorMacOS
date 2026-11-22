@@ -1,5 +1,32 @@
 import Foundation
 
+public enum FanSystemSafetyPolicy {
+    public static func requiresAutomaticControl(thermalState: ProcessInfo.ThermalState) -> Bool {
+        switch thermalState {
+        case .nominal, .fair, .serious: false
+        case .critical: true
+        @unknown default: true
+        }
+    }
+}
+
+public enum FanAutomaticRecoveryPolicy {
+    public static func isComplete(remainingManualFans: Int, diagnosticOverrideReleased: Bool) -> Bool {
+        remainingManualFans == 0 && diagnosticOverrideReleased
+    }
+}
+
+/// Deferred fans are tracked for lease recovery, but still belong to macOS.
+/// Their pending requests alone must never keep the diagnostic override alive.
+public enum FanManualSessionPolicy {
+    public static func shouldMaintainOverride(
+        controlledFanIndices: Set<Int>,
+        pendingFanIndices: Set<Int>
+    ) -> Bool {
+        !controlledFanIndices.subtracting(pendingFanIndices).isEmpty
+    }
+}
+
 public enum FanControlXPC {
     public static let machServiceName = "com.teamstat.VentiladorMacOS.helper"
     public static let daemonPlistName = "com.teamstat.VentiladorMacOS.helper.plist"
@@ -8,7 +35,22 @@ public enum FanControlXPC {
     public static let mainExecutableName = "VentiladorMacOS"
     public static let watchdogTimeout: TimeInterval = 12
     public static let controlOperationTimeout: TimeInterval = 12
-    public static let helperSchemaVersion = 11
+    /// Includes time waiting on the helper queue. Reserve the rest of the XPC
+    /// timeout for rollback; synchronous driver calls remain non-preemptable.
+    public static let manualAcquisitionTimeout: TimeInterval = 8
+    public static let helperSchemaVersion = 14
+}
+
+public enum FanAcquisitionDeadlinePolicy {
+    /// Reserve rollback time within both the request and the existing lease.
+    /// An older lease cannot gain time merely because another fan is pending.
+    public static func boundedDeadline(
+        requested: ContinuousClock.Instant,
+        lastHeartbeat: ContinuousClock.Instant?
+    ) -> ContinuousClock.Instant {
+        guard let lastHeartbeat else { return requested }
+        return min(requested, lastHeartbeat.advanced(by: .seconds(FanControlXPC.manualAcquisitionTimeout)))
+    }
 }
 
 /// Shared fail-safe policy for AC/battery transitions. Both the GUI and the
@@ -30,19 +72,50 @@ public enum PowerTransitionSafetyPolicy {
     }
 }
 
+/// Validates a physical fan range before any privileged write. A malformed
+/// SMC response must fail closed instead of being turned into an inverted
+/// clamp or an unsafe target.
+public enum FanRPMRangePolicy {
+    public static func isValid(minimumRPM: Double, maximumRPM: Double) -> Bool {
+        minimumRPM.isFinite && maximumRPM.isFinite &&
+        minimumRPM >= 0 && maximumRPM > minimumRPM
+    }
+
+    public static func clamped(
+        _ requestedRPM: Double,
+        minimumRPM: Double,
+        maximumRPM: Double
+    ) -> Double? {
+        guard requestedRPM.isFinite,
+              isValid(minimumRPM: minimumRPM, maximumRPM: maximumRPM) else {
+            return nil
+        }
+        return min(max(requestedRPM, minimumRPM), maximumRPM)
+    }
+}
+
 /// Resolves the main executable only when the privileged helper is actually
-/// embedded in the expected app-bundle layout. Renaming the outer `.app` is
-/// supported, but arbitrary sibling paths are rejected.
+/// embedded in the app-bundle layout accepted by ServiceManagement. New
+/// releases place the helper beside the main executable in `Contents/MacOS`,
+/// while the older `Contents/Library/HelperTools` location remains accepted
+/// so an already-installed daemon can fail safely during migration.
 public enum FanControlBundleLayout {
     public static func mainExecutableURL(forHelperExecutable helperURL: URL) -> URL? {
         let helper = helperURL.resolvingSymlinksInPath().standardizedFileURL
         guard helper.lastPathComponent == FanControlXPC.helperIdentifier else { return nil }
 
-        let helperTools = helper.deletingLastPathComponent()
-        guard helperTools.lastPathComponent == "HelperTools" else { return nil }
-        let library = helperTools.deletingLastPathComponent()
-        guard library.lastPathComponent == "Library" else { return nil }
-        let contents = library.deletingLastPathComponent()
+        let helperDirectory = helper.deletingLastPathComponent()
+        let contents: URL
+        switch helperDirectory.lastPathComponent {
+        case "MacOS":
+            contents = helperDirectory.deletingLastPathComponent()
+        case "HelperTools":
+            let library = helperDirectory.deletingLastPathComponent()
+            guard library.lastPathComponent == "Library" else { return nil }
+            contents = library.deletingLastPathComponent()
+        default:
+            return nil
+        }
         guard contents.lastPathComponent == "Contents" else { return nil }
         let app = contents.deletingLastPathComponent()
         guard app.pathExtension.caseInsensitiveCompare("app") == .orderedSame else { return nil }
@@ -86,17 +159,24 @@ public enum FanControlClientIdentityPolicy {
 }
 
 public enum FanWatchdogPolicy {
+    /// Missing or invalid heartbeat ages remain fail-safe in the watchdog,
+    /// but must use JSON null in diagnostics: JSON has no infinity/NaN.
+    public static func diagnosticHeartbeatAge(elapsed: TimeInterval) -> Any {
+        guard elapsed.isFinite, elapsed >= 0 else { return NSNull() }
+        return elapsed
+    }
+
     public static func shouldRestoreAutomatic(
         manualFanCount: Int,
         elapsed: TimeInterval,
         timeout: TimeInterval = FanControlXPC.watchdogTimeout
     ) -> Bool {
-        guard manualFanCount > 0,
-              elapsed.isFinite,
+        guard manualFanCount > 0 else { return false }
+        guard elapsed.isFinite,
               elapsed >= 0,
               timeout.isFinite,
-              timeout > 0 else { return false }
-        return elapsed > timeout
+              timeout > 0 else { return true }
+        return elapsed >= timeout
     }
 
     public static func shouldRestoreAutomatic(
@@ -123,6 +203,7 @@ public struct FanControlLeaseStatus: Codable, Equatable, Sendable {
     public let watchdogResetCount: Int
     public let powerTransitionSafetyActive: Bool
     public let powerTransitionSafetyRemainingSeconds: TimeInterval
+    public let automaticRecoveryPending: Bool
 
     public init(
         schemaVersion: Int = 1,
@@ -130,7 +211,8 @@ public struct FanControlLeaseStatus: Codable, Equatable, Sendable {
         manualFanIndices: [Int],
         watchdogResetCount: Int,
         powerTransitionSafetyActive: Bool = false,
-        powerTransitionSafetyRemainingSeconds: TimeInterval = 0
+        powerTransitionSafetyRemainingSeconds: TimeInterval = 0,
+        automaticRecoveryPending: Bool = false
     ) {
         self.schemaVersion = schemaVersion
         self.controlGeneration = controlGeneration
@@ -138,6 +220,7 @@ public struct FanControlLeaseStatus: Codable, Equatable, Sendable {
         self.watchdogResetCount = watchdogResetCount
         self.powerTransitionSafetyActive = powerTransitionSafetyActive
         self.powerTransitionSafetyRemainingSeconds = powerTransitionSafetyRemainingSeconds
+        self.automaticRecoveryPending = automaticRecoveryPending
     }
 }
 

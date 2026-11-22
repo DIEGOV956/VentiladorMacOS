@@ -10,8 +10,8 @@ struct AgreementSection: Identifiable, Sendable {
 }
 
 enum UserAgreement {
-    static let version = "2026.08.2"
-    static let effectiveDate = "8 de agosto de 2026"
+    static let version = "2026.08.4"
+    static let effectiveDate = "24 de agosto de 2026"
 
     static let sections: [AgreementSection] = [
         AgreementSection(
@@ -27,7 +27,7 @@ enum UserAgreement {
         AgreementSection(
             id: 3,
             title: "Riesgo y reglas de seguridad",
-            body: "El control manual o inteligente puede cambiar ruido, consumo energético, temperatura y desgaste. La aplicación limita cada orden al rango físico informado por el SMC, restaura el modo automático al salir cuando esa opción está activa y prioriza la refrigeración ante presión térmica. Aun así, usted debe vigilar el equipo y volver a Automático si observa comportamiento anormal."
+            body: "El control manual o inteligente puede cambiar ruido, consumo energético, temperatura y desgaste. La aplicación limita cada orden al rango físico informado por el SMC, exige lecturas recientes de categorías térmicas críticas, restaura Automático al perder CPU/GPU o al salir cuando esa opción está activa y prioriza la refrigeración ante presión térmica. Aun así, usted debe vigilar el equipo y volver a Automático si observa comportamiento anormal."
         ),
         AgreementSection(
             id: 4,
@@ -37,12 +37,12 @@ enum UserAgreement {
         AgreementSection(
             id: 5,
             title: "Motor inteligente local",
-            body: "El modo Inteligente no es un chatbot ni una IA generativa. Es un modelo estadístico adaptativo local: observa sesiones de aplicaciones demandantes, temperatura, tendencia térmica, carga global de CPU, RPM y estado de batería; aprende perfiles por aplicación y ajusta una predicción mediante regresión online. Las decisiones conservadoras requieren suficientes observaciones y muestran su nivel de confianza."
+            body: "El modo Inteligente que controla la curva no es generativo: es un modelo estadístico adaptativo local mediante regresión online que observa únicamente métricas agregadas de recursos del sistema (porcentaje de uso de CPU, huella de memoria residente en MiB, impacto térmico estimado, velocidad en RPM y fuente de alimentación). Esta observación tiene como único fin anticipar la refrigeración adecuada para evitar sobrecalentamiento. La inteligencia local NO examina cómo interactúa el usuario con sus aplicaciones ni qué contenidos se visualizan en ellas."
         ),
         AgreementSection(
             id: 6,
             title: "Privacidad y datos",
-            body: "La aplicación no envía telemetría ni vende datos. Las comprobaciones de actualización, cuando el usuario las habilita o solicita, descargan únicamente un manifiesto firmado y el instalador desde el canal configurado. Cuando el monitoreo consciente de apps está activo, procesa localmente las aplicaciones en ejecución para detectar carga de CPU y puede guardar perfiles de las sesiones demandantes; esta función puede desactivarse desde Ajustes. El historial térmico, perfiles, reglas y modelo predictivo se guardan localmente en Application Support y pueden incluir identificadores, nombres de aplicaciones y métricas térmicas agregadas. No se registran documentos, contenido de ventanas, teclas, audio, cámara ni navegación."
+            body: "La aplicación no envía telemetría ni vende datos. Las comprobaciones de actualización, cuando el usuario las habilita o solicita, descargan únicamente un manifiesto firmado y el instalador desde el canal configurado. Cuando el monitoreo consciente de apps está activo, analiza localmente los procesos en ejecución exclusivamente a nivel de métricas de rendimiento del sistema (porcentaje de CPU y memoria residente en MiB) para anticipar la huella térmica; jamás lee ni analiza el contenido de sus aplicaciones, archivos, documentos, pantallas, ventanas abiertas, teclas, audio, cámara ni historial de navegación web. Todo el procesamiento y almacenamiento se realiza exclusivamente de forma local y privada en su Mac."
         ),
         AgreementSection(
             id: 7,

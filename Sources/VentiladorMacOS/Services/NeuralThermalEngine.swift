@@ -11,7 +11,12 @@
 import Foundation
 import SwiftUI
 import Combine
+import CryptoKit
+#if canImport(Accelerate)
+import Accelerate
+#endif
 import VentiladorSMCCore
+import VentiladorXPCProtocol
 
 // MARK: - Clasificación Autónoma de Cargas de Trabajo
 
@@ -85,6 +90,24 @@ public struct AutonomousWorkloadClassification: Sendable, Equatable {
     }
 }
 
+enum NeuralTelemetryPublicationPolicy {
+    static func shouldPublishWorkload(
+        previous: AutonomousWorkloadClassification?,
+        next: AutonomousWorkloadClassification
+    ) -> Bool {
+        guard let previous else { return true }
+        return previous.category != next.category ||
+            previous.primaryProcessName != next.primaryProcessName ||
+            previous.isHeuristicallyBoosted != next.isHeuristicallyBoosted ||
+            abs(previous.confidence - next.confidence) >= 0.03
+    }
+
+    static func shouldPublishPeak(previous: Double, next: Double) -> Bool {
+        guard previous.isFinite, next.isFinite else { return previous != next }
+        return abs(previous - next) >= 0.20
+    }
+}
+
 // MARK: - Clasificador Autónomo de Procesos y Cargas
 
 public enum AutonomousWorkloadClassifier {
@@ -96,7 +119,8 @@ public enum AutonomousWorkloadClassifier {
         maxProcessRSSMB: Double,
         gpuTemperature: Double,
         cpuTemperature: Double,
-        thermalSlope: Double
+        thermalSlope: Double,
+        gpuWorkloadEvidence: Bool = false
     ) -> AutonomousWorkloadClassification {
         let safeCPU = totalGameOrHeavyCPU.isFinite ? max(0, totalGameOrHeavyCPU) : 0
         let safeRSS = maxProcessRSSMB.isFinite ? max(0, maxProcessRSSMB) : 0
@@ -119,6 +143,20 @@ public enum AutonomousWorkloadClassifier {
                 primaryProcessName: primary,
                 reason: "Alta demanda simultánea CPU (\(Int(safeCPU))%) y calentamiento activo de GPU (\(Int(safeGPU))°C)",
                 isHeuristicallyBoosted: isKnown3D
+            )
+        }
+
+        // macOS does not expose a stable public per-process GPU percentage.
+        // Combine real GPU temperature with a process identity that is known to
+        // submit Metal/render work instead of inventing a utilization number.
+        if gpuWorkloadEvidence && safeGPU > 58.0 && safeCPU > 35.0 {
+            let primary = activeBundleIDs.first.flatMap { appNames[$0] } ?? "Carga Metal / GPU"
+            return AutonomousWorkloadClassification(
+                category: .heavyCompute,
+                confidence: min(0.90, 0.78 + max(0, safeGPU - 58) * 0.01),
+                primaryProcessName: primary,
+                reason: "Proceso gráfico activo con presión térmica real de GPU (\(Int(safeGPU))°C)",
+                isHeuristicallyBoosted: true
             )
         }
 
@@ -145,7 +183,7 @@ public enum AutonomousWorkloadClassifier {
                 category: .localAI,
                 confidence: hasAIFlavor ? 0.94 : 0.82,
                 primaryProcessName: primary,
-                reason: "Alta huella en Memoria Unificada (\(Int(safeRSS)) MB) con inferencia activa",
+                reason: "Alta huella en Memoria Unificada (\(Int(safeRSS)) MiB) compatible con una posible carga de IA",
                 isHeuristicallyBoosted: hasAIFlavor
             )
         }
@@ -203,13 +241,15 @@ public struct WorkloadHysteresisFilter: Sendable {
             holdCyclesRemaining -= 1
             // Mantener la categoría alta pero decaer suavemente la confianza
             let decayedConfidence = max(0.60, current.confidence * 0.96)
-            return AutonomousWorkloadClassification(
+            let held = AutonomousWorkloadClassification(
                 category: current.category,
                 confidence: decayedConfidence,
                 primaryProcessName: current.primaryProcessName,
                 reason: "\(current.reason) (Retención por histéresis)",
                 isHeuristicallyBoosted: current.isHeuristicallyBoosted
             )
+            activeClassification = held
+            return held
         } else {
             // Se agotó la ventana de retención: transición limpia a la categoría menor
             activeClassification = raw
@@ -264,8 +304,21 @@ public struct NeuralDenseLayer: Codable, Sendable {
         return true
     }
 
+    /// Codable can produce finite arrays with incompatible dimensions. Every
+    /// parameter and momentum tensor must match before inference or training
+    /// indexes them; checking only the number of output rows is insufficient.
+    public func hasValidShape(numInputs: Int, numOutputs: Int) -> Bool {
+        numInputs > 0 && numOutputs > 0 &&
+        weights.count == numOutputs &&
+        weights.allSatisfy { $0.count == numInputs } &&
+        biases.count == numOutputs &&
+        weightMomentum.count == numOutputs &&
+        weightMomentum.allSatisfy { $0.count == numInputs } &&
+        biasMomentum.count == numOutputs
+    }
+
     public mutating func sanitize(numInputs: Int, numOutputs: Int) {
-        if !isFinite || weights.count != numOutputs {
+        if !isFinite || !hasValidShape(numInputs: numInputs, numOutputs: numOutputs) {
             self = NeuralDenseLayer(numInputs: numInputs, numOutputs: numOutputs)
         }
     }
@@ -274,7 +327,7 @@ public struct NeuralDenseLayer: Codable, Sendable {
     @inline(__always)
     public static func gelu(_ x: Double) -> Double {
         let clampedX = min(max(x, -15.0), 15.0)
-        let arg = sqrt(2.0 / .pi) * (clampedX + 0.044715 * pow(clampedX, 3))
+        let arg = sqrt(2.0 / .pi) * (clampedX + 0.044715 * clampedX * clampedX * clampedX)
         let clampedArg = min(max(arg, -15.0), 15.0)
         return 0.5 * clampedX * (1.0 + tanh(clampedArg))
     }
@@ -282,8 +335,9 @@ public struct NeuralDenseLayer: Codable, Sendable {
     /// Derivada aproximada de GELU numéricamente estable
     @inline(__always)
     public static func geluDerivative(_ x: Double) -> Double {
+        guard (-15...15).contains(x) else { return 0 }
         let clampedX = min(max(x, -15.0), 15.0)
-        let arg = sqrt(2.0 / .pi) * (clampedX + 0.044715 * pow(clampedX, 3))
+        let arg = sqrt(2.0 / .pi) * (clampedX + 0.044715 * clampedX * clampedX * clampedX)
         let clampedArg = min(max(arg, -15.0), 15.0)
         let th = tanh(clampedArg)
         let sech2 = max(0.0, 1.0 - th * th)
@@ -291,31 +345,109 @@ public struct NeuralDenseLayer: Codable, Sendable {
         return 0.5 * (1.0 + th) + 0.5 * clampedX * sech2 * dArg
     }
 
-    /// Forward pass
+    /// Forward pass acelerado por hardware vectorial (vDSP / Apple Silicon)
     public func forward(inputs: [Double], applyActivation: Bool = true) -> (raw: [Double], activated: [Double]) {
-        var raw: [Double] = []
-        var activated: [Double] = []
-        raw.reserveCapacity(weights.count)
-        activated.reserveCapacity(weights.count)
+        guard hasValidShape(numInputs: inputs.count, numOutputs: weights.count),
+              isFinite,
+              inputs.allSatisfy(\.isFinite) else { return ([], []) }
+        return forwardValidated(inputs: inputs, applyActivation: applyActivation)
+    }
 
-        for o in 0..<weights.count {
+    // The enclosing network validates all three layers once before a pass.
+    // Public layer entry points retain their independent corruption guards.
+    fileprivate func forwardValidated(inputs: [Double], applyActivation: Bool) -> (raw: [Double], activated: [Double]) {
+        let count = weights.count
+        var raw = [Double](repeating: 0.0, count: count)
+        var activated = [Double](repeating: 0.0, count: count)
+
+        #if canImport(Accelerate)
+        inputs.withUnsafeBufferPointer { inBuf in
+            guard let inBase = inBuf.baseAddress else { return }
+            let inCount = inBuf.count
+            for o in 0..<count {
+                var sum = biases[o]
+                let wRow = weights[o]
+                let n = min(wRow.count, inCount)
+                if n > 0 {
+                    var dot: Double = 0.0
+                    wRow.withUnsafeBufferPointer { wBuf in
+                        if let wBase = wBuf.baseAddress {
+                            vDSP_dotprD(wBase, 1, inBase, 1, &dot, vDSP_Length(n))
+                        }
+                    }
+                    sum += dot
+                }
+                raw[o] = sum
+                activated[o] = applyActivation ? Self.gelu(sum) : sum
+            }
+        }
+        #else
+        for o in 0..<count {
             var sum = biases[o]
             let wRow = weights[o]
             let inCount = min(wRow.count, inputs.count)
             for i in 0..<inCount {
                 sum += wRow[i] * inputs[i]
             }
-            raw.append(sum)
-            activated.append(applyActivation ? Self.gelu(sum) : sum)
+            raw[o] = sum
+            activated[o] = applyActivation ? Self.gelu(sum) : sum
         }
+        #endif
         return (raw, activated)
+    }
+
+    /// Inferencia optimizada directa a activación con aceleración vectorial hardware (vDSP / Apple Silicon)
+    public func forwardActivated(inputs: [Double], applyActivation: Bool = true) -> [Double] {
+        guard hasValidShape(numInputs: inputs.count, numOutputs: weights.count),
+              isFinite,
+              inputs.allSatisfy(\.isFinite) else { return [] }
+        return forwardActivatedValidated(inputs: inputs, applyActivation: applyActivation)
+    }
+
+    fileprivate func forwardActivatedValidated(inputs: [Double], applyActivation: Bool) -> [Double] {
+        let count = weights.count
+        var activated = [Double](repeating: 0.0, count: count)
+
+        #if canImport(Accelerate)
+        inputs.withUnsafeBufferPointer { inBuf in
+            guard let inBase = inBuf.baseAddress else { return }
+            let inCount = inBuf.count
+            for o in 0..<count {
+                var sum = biases[o]
+                let wRow = weights[o]
+                let n = min(wRow.count, inCount)
+                if n > 0 {
+                    var dot: Double = 0.0
+                    wRow.withUnsafeBufferPointer { wBuf in
+                        if let wBase = wBuf.baseAddress {
+                            vDSP_dotprD(wBase, 1, inBase, 1, &dot, vDSP_Length(n))
+                        }
+                    }
+                    sum += dot
+                }
+                activated[o] = applyActivation ? Self.gelu(sum) : sum
+            }
+        }
+        #else
+        for o in 0..<count {
+            var sum = biases[o]
+            let wRow = weights[o]
+            let inCount = min(wRow.count, inputs.count)
+            for i in 0..<inCount {
+                sum += wRow[i] * inputs[i]
+            }
+            activated[o] = applyActivation ? Self.gelu(sum) : sum
+        }
+        #endif
+        return activated
     }
 }
 
 // MARK: - Red Neuronal Artificial On-Device con SGD, Momentum y Gradient Clipping
 
 public struct ThermalNeuralNetwork: Codable, Sendable {
-    public var schemaVersion: Int = 1
+    public static let currentSchemaVersion = 2
+    public var schemaVersion: Int = 2
     public var layer1: NeuralDenseLayer // 10 -> 16
     public var layer2: NeuralDenseLayer // 16 -> 8
     public var layer3: NeuralDenseLayer // 8 -> 1
@@ -328,27 +460,66 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
     public var gradientClipThreshold: Double = 1.5
 
     public init() {
-        self.schemaVersion = 1
+        self.schemaVersion = Self.currentSchemaVersion
         self.layer1 = NeuralDenseLayer(numInputs: 10, numOutputs: 16)
         self.layer2 = NeuralDenseLayer(numInputs: 16, numOutputs: 8)
         self.layer3 = NeuralDenseLayer(numInputs: 8, numOutputs: 1)
     }
 
     public var isHealthy: Bool {
+        schemaVersion == Self.currentSchemaVersion &&
+        trainingSampleCount >= 0 && trainingSampleCount < Int.max &&
+        learningRate.isFinite && learningRate > 0 && learningRate <= 0.1 &&
+        momentum.isFinite && (0..<1).contains(momentum) &&
+        weightDecay.isFinite && (0...1).contains(weightDecay) &&
+        gradientClipThreshold.isFinite && gradientClipThreshold > 0 && gradientClipThreshold <= 10 &&
+        layer1.hasValidShape(numInputs: 10, numOutputs: 16) &&
+        layer2.hasValidShape(numInputs: 16, numOutputs: 8) &&
+        layer3.hasValidShape(numInputs: 8, numOutputs: 1) &&
         layer1.isFinite && layer2.isFinite && layer3.isFinite &&
         meanSquaredError.isFinite && meanSquaredError >= 0
     }
 
     public mutating func resetToHealthyDefaults() {
-        self.layer1 = NeuralDenseLayer(numInputs: 10, numOutputs: 16)
-        self.layer2 = NeuralDenseLayer(numInputs: 16, numOutputs: 8)
-        self.layer3 = NeuralDenseLayer(numInputs: 8, numOutputs: 1)
-        self.meanSquaredError = 0.01
-        self.trainingSampleCount = max(0, min(trainingSampleCount, 5))
+        let defaults = ThermalNeuralNetwork()
+        self.schemaVersion = defaults.schemaVersion
+        self.layer1 = defaults.layer1
+        self.layer2 = defaults.layer2
+        self.layer3 = defaults.layer3
+        self.meanSquaredError = defaults.meanSquaredError
+        self.trainingSampleCount = defaults.trainingSampleCount
+        if !learningRate.isFinite || learningRate <= 0 || learningRate > 0.1 {
+            learningRate = defaults.learningRate
+        }
+        if !momentum.isFinite || !(0..<1).contains(momentum) {
+            momentum = defaults.momentum
+        }
+        if !weightDecay.isFinite || !(0...1).contains(weightDecay) {
+            weightDecay = defaults.weightDecay
+        }
+        if !gradientClipThreshold.isFinite || gradientClipThreshold <= 0 || gradientClipThreshold > 10 {
+            gradientClipThreshold = defaults.gradientClipThreshold
+        }
     }
 
     public var confidence: Double {
         min(1.0, Double(trainingSampleCount) / 25.0)
+    }
+
+    /// Error-weighted model influence, separate from sample maturity. This is
+    /// a conservative heuristic, not a calibrated probability of correctness.
+    public var validatedConfidence: Double {
+        guard isHealthy else { return 0 }
+        return confidenceAfterValidation
+    }
+
+    /// Only use after validating the entire model in this operation. Keeping
+    /// the arithmetic shared preserves the standalone confidence API's guards.
+    private var confidenceAfterValidation: Double {
+        guard trainingSampleCount > 0 else { return 0 }
+        let rmse = sqrt(meanSquaredError) * 100.0
+        guard rmse.isFinite else { return 0 }
+        return confidence * max(0, 1.0 - rmse / 30.0)
     }
 
     public var rootMeanSquaredErrorCelsius: Double {
@@ -379,7 +550,7 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
         let normGPU = min(max(safeGPU / 100.0, 0.2), 1.2)
         let normUsage = min(max(safeUsage, 0.0), 1.0)
         let normDur = min(max(safeDur / 600.0, 0.0), 1.0) // Escala de 10 minutos
-        let angle = Double(abs(hourOfDay) % 24) / 24.0 * 2.0 * .pi
+        let angle = Double((hourOfDay % 24 + 24) % 24) / 24.0 * 2.0 * .pi
         let normBatt = isOnBattery ? 1.0 : 0.0
         let normWorkload = min(max(safeWorkload, 0.0), 1.0)
         let interaction = normUsage * normGPU
@@ -400,25 +571,31 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
 
     /// Inferencia predictiva con guardas de robustez y auto-recuperación
     public mutating func predict(features: [Double]) -> Double {
+        predictWithConfidence(features: features).peak
+    }
+
+    /// A telemetry inference needs both values. Validate weights, momentum and
+    /// shape once, then return a coherent pair from that same model revision.
+    mutating func predictWithConfidence(features: [Double]) -> (peak: Double, confidence: Double) {
         guard features.count == 10, features.allSatisfy({ $0.isFinite }) else {
-            return 55.0
+            return (55.0, 0)
         }
 
         if !isHealthy {
             resetToHealthyDefaults()
         }
 
-        let (_, h1) = layer1.forward(inputs: features, applyActivation: true)
-        let (_, h2) = layer2.forward(inputs: h1, applyActivation: true)
-        let (_, out) = layer3.forward(inputs: h2, applyActivation: false)
+        let h1 = layer1.forwardActivatedValidated(inputs: features, applyActivation: true)
+        let h2 = layer2.forwardActivatedValidated(inputs: h1, applyActivation: true)
+        let out = layer3.forwardActivatedValidated(inputs: h2, applyActivation: false)
 
         guard let rawOutput = out.first, rawOutput.isFinite else {
             resetToHealthyDefaults()
-            return 60.0
+            return (60.0, 0)
         }
 
         // Desnormalizar a escala Celsius segura (30.0 - 115.0 °C)
-        return min(max(rawOutput * 100.0, 30.0), 115.0)
+        return (min(max(rawOutput * 100.0, 30.0), 115.0), confidenceAfterValidation)
     }
 
     /// Inferencia no mutante de sólo lectura
@@ -426,10 +603,10 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
         guard features.count == 10, features.allSatisfy({ $0.isFinite }), isHealthy else {
             return 55.0
         }
-        let (_, h1) = layer1.forward(inputs: features, applyActivation: true)
-        let (_, h2) = layer2.forward(inputs: h1, applyActivation: true)
-        let (_, out) = layer3.forward(inputs: h2, applyActivation: false)
-        let rawOutput = out.first ?? 0.60
+        let h1 = layer1.forwardActivatedValidated(inputs: features, applyActivation: true)
+        let h2 = layer2.forwardActivatedValidated(inputs: h1, applyActivation: true)
+        let out = layer3.forwardActivatedValidated(inputs: h2, applyActivation: false)
+        guard let rawOutput = out.first, rawOutput.isFinite else { return 55.0 }
         return min(max(rawOutput * 100.0, 30.0), 115.0)
     }
 
@@ -452,25 +629,58 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
         let effectiveLR = max(0.001, learningRate / (1.0 + 0.003 * Double(trainingSampleCount)))
 
         // 1. Forward Pass
-        let (raw1, h1) = layer1.forward(inputs: features, applyActivation: true)
-        let (raw2, h2) = layer2.forward(inputs: h1, applyActivation: true)
-        let (_, out) = layer3.forward(inputs: h2, applyActivation: false)
+        let (raw1, h1) = layer1.forwardValidated(inputs: features, applyActivation: true)
+        let (raw2, h2) = layer2.forwardValidated(inputs: h1, applyActivation: true)
+        let out = layer3.forwardActivatedValidated(inputs: h2, applyActivation: false)
 
         guard let predicted = out.first, predicted.isFinite else {
             resetToHealthyDefaults()
             return
         }
 
-        // 2. Error y Gradient Clipping en la salida
-        let error = min(max(predicted - normalizedTarget, -gradientClipThreshold), gradientClipThreshold)
-        let sampleLoss = error * error
+        // 2. Keep the actual squared prediction error for validation metrics.
+        let rawError = predicted - normalizedTarget
+        let sampleLoss = rawError * rawError
+        guard sampleLoss.isFinite else {
+            resetToHealthyDefaults()
+            return
+        }
+        // Preserve cold-start convergence while the random initialization is
+        // still collecting its first 25 observations. Once mature, Huber's
+        // derivative limits isolated residuals above 15 °C and remains exactly
+        // equivalent to the previous gradient near the target. Schema-2
+        // weights, feature scaling and optimizer state remain compatible.
+        // https://docs.pytorch.org/docs/2.9/generated/torch.nn.HuberLoss.html
+        let residualLimit = trainingSampleCount < 25 ? gradientClipThreshold : min(0.15, gradientClipThreshold)
+        let error = min(max(rawError, -residualLimit), residualLimit)
 
         trainingSampleCount += 1
         let count = Double(trainingSampleCount)
         meanSquaredError = (meanSquaredError * (count - 1) + sampleLoss) / count
 
-        // 3. Backprop: Capa 3
+        // Compute every delta from the same forward-pass weights before SGD
+        // changes them. Layer 1 needs the GELU derivative of layer 2 as well.
         let dOut = error
+        let deltas2 = h2.indices.map { i in
+            min(max(dOut * layer3.weights[0][i] * NeuralDenseLayer.geluDerivative(raw2[i]),
+                -gradientClipThreshold), gradientClipThreshold)
+        }
+        var deltas1 = [Double](repeating: 0, count: h1.count)
+        // Visit each contiguous row once. Each neuron's additions retain the
+        // same ordering as the column-wise reduction used by backpropagation.
+        for output in deltas2.indices {
+            let row = layer2.weights[output]
+            let delta = deltas2[output]
+            for input in row.indices {
+                deltas1[input] += delta * row[input]
+            }
+        }
+        for input in deltas1.indices {
+            deltas1[input] = min(max(deltas1[input] * NeuralDenseLayer.geluDerivative(raw1[input]),
+                -gradientClipThreshold), gradientClipThreshold)
+        }
+
+        // 3. SGD: Capa 3
         for i in 0..<layer3.weights[0].count {
             let grad = min(max(dOut * h2[i], -gradientClipThreshold), gradientClipThreshold)
             layer3.weightMomentum[0][i] = momentum * layer3.weightMomentum[0][i] - effectiveLR * grad
@@ -479,14 +689,9 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
         layer3.biasMomentum[0] = momentum * layer3.biasMomentum[0] - effectiveLR * dOut
         layer3.biases[0] += layer3.biasMomentum[0]
 
-        // 4. Backprop: Capa 2
-        var dH2 = [Double](repeating: 0.0, count: h2.count)
-        for i in 0..<h2.count {
-            dH2[i] = dOut * layer3.weights[0][i]
-        }
+        // 4. SGD: Capa 2
         for o in 0..<layer2.weights.count {
-            let dAct = NeuralDenseLayer.geluDerivative(raw2[o])
-            let delta = min(max(dH2[o] * dAct, -gradientClipThreshold), gradientClipThreshold)
+            let delta = deltas2[o]
             for i in 0..<layer2.weights[o].count {
                 let grad = min(max(delta * h1[i], -gradientClipThreshold), gradientClipThreshold)
                 layer2.weightMomentum[o][i] = momentum * layer2.weightMomentum[o][i] - effectiveLR * grad
@@ -496,18 +701,9 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
             layer2.biases[o] += layer2.biasMomentum[o]
         }
 
-        // 5. Backprop: Capa 1
-        var dH1 = [Double](repeating: 0.0, count: h1.count)
-        for i in 0..<h1.count {
-            var sum = 0.0
-            for o in 0..<layer2.weights.count {
-                sum += dH2[o] * layer2.weights[o][i]
-            }
-            dH1[i] = sum
-        }
+        // 5. SGD: Capa 1
         for o in 0..<layer1.weights.count {
-            let dAct = NeuralDenseLayer.geluDerivative(raw1[o])
-            let delta = min(max(dH1[o] * dAct, -gradientClipThreshold), gradientClipThreshold)
+            let delta = deltas1[o]
             for i in 0..<layer1.weights[o].count {
                 let grad = min(max(delta * features[i], -gradientClipThreshold), gradientClipThreshold)
                 layer1.weightMomentum[o][i] = momentum * layer1.weightMomentum[o][i] - effectiveLR * grad
@@ -516,6 +712,38 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
             layer1.biasMomentum[o] = momentum * layer1.biasMomentum[o] - effectiveLR * delta
             layer1.biases[o] += layer1.biasMomentum[o]
         }
+        if !isHealthy { resetToHealthyDefaults() }
+    }
+}
+
+/// Validates size before decoding and bounds the actual read as well, so a
+/// file that grows after the metadata check cannot allocate an unbounded Data.
+enum NeuralModelPersistencePolicy {
+    static let maximumBytes = 1024 * 1024
+
+    enum ReadError: Error { case invalidSize }
+
+    static func readData(from url: URL) throws -> Data {
+        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
+        guard let size = attributes[.size] as? NSNumber,
+              size.int64Value > 0,
+              size.int64Value <= Int64(maximumBytes) else {
+            throw ReadError.invalidSize
+        }
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
+        guard !data.isEmpty, data.count <= maximumBytes else {
+            throw ReadError.invalidSize
+        }
+        return data
+    }
+
+    static func readValidatedSnapshot(from url: URL) throws -> (data: Data, model: ThermalNeuralNetwork) {
+        let data = try readData(from: url)
+        let model = try JSONDecoder().decode(ThermalNeuralNetwork.self, from: data)
+        guard model.isHealthy else { throw CocoaError(.fileReadCorruptFile) }
+        return (data, model)
     }
 }
 
@@ -523,23 +751,45 @@ public struct ThermalNeuralNetwork: Codable, Sendable {
 
 @MainActor
 public final class ThermalNeuralBrain: ObservableObject {
-    @Published public private(set) var neuralNetwork = ThermalNeuralNetwork()
+    @Published public private(set) var neuralNetwork = ThermalNeuralNetwork() {
+        didSet {
+            // Every mutation, including optimizer updates, repair and loading a
+            // snapshot, invalidates the prediction/confidence pair together.
+            invalidateInferenceCache()
+        }
+    }
     @Published public private(set) var currentWorkload: AutonomousWorkloadClassification? = nil
-    @Published public private(set) var isAIPilotActive: Bool = true
     @Published public private(set) var latestPredictedPeakCelsius: Double = 50.0
 
     private var hysteresisFilter = WorkloadHysteresisFilter(maxHoldCycles: 8)
     private var smoothedTargetRPM: Double? = nil
+    private var smoothedPredictedPeak: Double = 50.0
     private var pendingSavesCount: Int = 0
     private var lastSaveTime: Date = .distantPast
+    private var lastInferenceFeatures: [Double]?
+    private var lastInferencePrediction: Double?
+    private var lastInferenceValidatedConfidence: Double?
+    private var replacesBackupAfterReset = false
     private let persistenceEnabled: Bool
+    private let storageDirectoryOverride: URL?
 
     private var appSupportDir: URL {
-        let paths = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
-        let dir = paths[0].appendingPathComponent("VentiladorMacOS", isDirectory: true)
+        let defaultDirectory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("VentiladorMacOS", isDirectory: true)
+        let dir = storageDirectoryOverride ?? defaultDirectory
         if !FileManager.default.fileExists(atPath: dir.path) {
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(
+                at: dir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
         }
+        // Keep learned local state private even when the directory pre-dates
+        // this protection or the process umask is more permissive.
+        try? FileManager.default.setAttributes(
+            [.posixPermissions: 0o700],
+            ofItemAtPath: dir.path
+        )
         return dir
     }
 
@@ -547,8 +797,13 @@ public final class ThermalNeuralBrain: ObservableObject {
         appSupportDir.appendingPathComponent("neural_weights.json")
     }
 
-    public init(persistenceEnabled: Bool = true) {
+    private var backupURL: URL {
+        saveURL.appendingPathExtension("backup")
+    }
+
+    public init(persistenceEnabled: Bool = true, storageDirectory: URL? = nil) {
         self.persistenceEnabled = persistenceEnabled
+        self.storageDirectoryOverride = storageDirectory
         if persistenceEnabled {
             loadNeuralWeights()
         }
@@ -558,19 +813,58 @@ public final class ThermalNeuralBrain: ObservableObject {
         Int(neuralNetwork.confidence * 100)
     }
 
+    /// Read-only evidence for prospective evaluation. Cached features belong
+    /// to the cached prediction; a nearby current vector must not replace them.
+    func evaluationEvidence(initialTemperature: Double) -> ThermalEvaluationNeuralEvidence? {
+        guard ThermalEvaluationPolicy.validTemperature(initialTemperature),
+              neuralNetwork.isHealthy, let workload = currentWorkload,
+              let features = lastInferenceFeatures, features.count == 10,
+              let predicted = lastInferencePrediction,
+              ThermalEvaluationPolicy.validTemperature(predicted),
+              ThermalEvaluationPolicy.validTemperature(latestPredictedPeakCelsius) else { return nil }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(neuralNetwork) else { return nil }
+        let identity = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        return ThermalEvaluationNeuralEvidence(
+            features: features, predictedPeak: max(initialTemperature, predicted),
+            displayedPeak: max(initialTemperature, latestPredictedPeakCelsius),
+            modelIdentity: identity, trainingSampleCount: neuralNetwork.trainingSampleCount,
+            workloadCategory: workload.category.rawValue
+        )
+    }
+
     public var rmseDisplay: String {
-        String(format: "±%.1f°C", neuralNetwork.rootMeanSquaredErrorCelsius)
+        guard neuralNetwork.trainingSampleCount > 0, neuralNetwork.isHealthy else {
+            return "Esperando sesiones".localized
+        }
+        return String(format: "%.1f °C", sqrt(neuralNetwork.meanSquaredError) * 100)
     }
 
     public func resetLearning() {
         neuralNetwork = ThermalNeuralNetwork()
-        currentWorkload = nil
-        latestPredictedPeakCelsius = 50.0
-        smoothedTargetRPM = nil
-        hysteresisFilter = WorkloadHysteresisFilter(maxHoldCycles: 8)
+        resetTelemetry()
         pendingSavesCount = 0
         lastSaveTime = Date()
+        replacesBackupAfterReset = true
         saveNeuralWeights()
+    }
+
+    /// Clear transient inference after sleep, missing telemetry or disabling
+    /// learning, while preserving the model learned from valid observations.
+    public func resetTelemetry() {
+        currentWorkload = nil
+        latestPredictedPeakCelsius = 50.0
+        smoothedPredictedPeak = 50.0
+        smoothedTargetRPM = nil
+        hysteresisFilter = WorkloadHysteresisFilter(maxHoldCycles: 8)
+        invalidateInferenceCache()
+    }
+
+    private func invalidateInferenceCache() {
+        lastInferenceFeatures = nil
+        lastInferencePrediction = nil
+        lastInferenceValidatedConfidence = nil
     }
 
     /// In-memory data for screenshots and visual tests. This intentionally
@@ -581,13 +875,18 @@ public final class ThermalNeuralBrain: ObservableObject {
         neuralNetwork.meanSquaredError = 0.0016
         currentWorkload = nil
         latestPredictedPeakCelsius = 79.1
+        smoothedPredictedPeak = 79.1
         smoothedTargetRPM = 3_850
         hysteresisFilter = WorkloadHysteresisFilter(maxHoldCycles: 8)
         pendingSavesCount = 0
         lastSaveTime = .distantPast
+        invalidateInferenceCache()
     }
 
-    /// Evalúa la telemetría en tiempo real y produce la recomendación autónoma con filtros de seguridad
+    /// Evalúa la telemetría en tiempo real y produce la recomendación autónoma con filtros de seguridad.
+    /// `predictionHorizon` is the future interval whose peak is being estimated,
+    /// matching the observed window duration used for training. It is not the
+    /// elapsed age of a workload; heat-soak has its own independent policy.
     public func processTelemetry(
         activeBundleIDs: [String],
         appNames: [String: String],
@@ -595,78 +894,149 @@ public final class ThermalNeuralBrain: ObservableObject {
         cpuTemp: Double,
         gpuTemp: Double,
         cpuUsage: Double,
-        sessionDuration: TimeInterval,
+        predictionHorizon: TimeInterval,
         isOnBattery: Bool,
         minRPM: Double,
-        maxRPM: Double
+        maxRPM: Double,
+        thermalSlopePerSecond: Double = 0,
+        workloadCPUFraction: Double? = nil,
+        maxProcessRSSMB: Double = 0,
+        gpuWorkloadEvidence: Bool = false,
+        systemThermalPressure: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState,
+        now: Date = Date()
     ) -> (targetRPM: Double, prediction: Double, explanation: String) {
-        let safeMinRPM = minRPM.isFinite ? max(0, minRPM) : 1200.0
-        let safeMaxRPM = maxRPM.isFinite ? max(safeMinRPM + 100, maxRPM) : 6800.0
-        let safeTemp = currentTemp.isFinite ? currentTemp : 50.0
+        guard FanRPMRangePolicy.isValid(minimumRPM: minRPM, maximumRPM: maxRPM),
+              SMCKit.isValidFanSpeed(minRPM), SMCKit.isValidFanSpeed(maxRPM) else {
+            resetTelemetry()
+            return (0, 55, "Límites físicos de ventiladores no disponibles")
+        }
+        let safeMinRPM = minRPM
+        let safeMaxRPM = maxRPM
+        let safeTemp = ThermalSignalPolicy.validTemperatureRange.contains(currentTemp) ? currentTemp : 50.0
 
         // 1. Clasificación con filtro de histéresis
         let rawWorkload = AutonomousWorkloadClassifier.classify(
             activeBundleIDs: activeBundleIDs,
             appNames: appNames,
-            totalGameOrHeavyCPU: (cpuUsage.isFinite ? cpuUsage : 0.1) * 100.0,
-            maxProcessRSSMB: 500.0,
+            totalGameOrHeavyCPU: (
+                workloadCPUFraction?.isFinite == true
+                    ? max(0, workloadCPUFraction ?? 0)
+                    : (cpuUsage.isFinite ? max(0, cpuUsage) : 0.1)
+            ) * 100.0,
+            maxProcessRSSMB: maxProcessRSSMB,
             gpuTemperature: gpuTemp.isFinite ? gpuTemp : 45.0,
             cpuTemperature: cpuTemp.isFinite ? cpuTemp : 50.0,
-            thermalSlope: 0.05
+            thermalSlope: thermalSlopePerSecond,
+            gpuWorkloadEvidence: gpuWorkloadEvidence
         )
         let filteredWorkload = hysteresisFilter.update(raw: rawWorkload)
-        self.currentWorkload = filteredWorkload
+        if NeuralTelemetryPublicationPolicy.shouldPublishWorkload(
+            previous: currentWorkload,
+            next: filteredWorkload
+        ) {
+            self.currentWorkload = filteredWorkload
+        }
 
         // 2. Extracción de características e inferencia neuronal
-        let hour = Calendar.current.component(.hour, from: Date())
+        let hour = Calendar.current.component(.hour, from: now)
         let features = ThermalNeuralNetwork.extractFeatures(
             startTemp: safeTemp,
             cpuTemp: cpuTemp,
             gpuTemp: gpuTemp,
             cpuUsage: cpuUsage,
-            durationSeconds: sessionDuration,
+            durationSeconds: predictionHorizon,
             hourOfDay: hour,
             isOnBattery: isOnBattery,
             workloadFraction: filteredWorkload.category.targetPreRampFraction
         )
-        let neuralPeak = neuralNetwork.predict(features: features)
+        let neuralPeak: Double
+        let validatedConfidence: Double
+        if let lastF = lastInferenceFeatures,
+           let lastP = lastInferencePrediction,
+           let lastConfidence = lastInferenceValidatedConfidence,
+           zip(features, lastF).allSatisfy({ abs($0 - $1) < 0.003 }) {
+            neuralPeak = lastP
+            validatedConfidence = lastConfidence
+        } else {
+            let inference = neuralNetwork.predictWithConfidence(features: features)
+            neuralPeak = inference.peak
+            validatedConfidence = inference.confidence
+            lastInferenceFeatures = features
+            lastInferencePrediction = neuralPeak
+            lastInferenceValidatedConfidence = validatedConfidence
+        }
 
         // Suavizado exponencial de la predicción térmica para evitar fluctuaciones
         let alpha = 0.30
-        let smoothedPeak = alpha * neuralPeak + (1.0 - alpha) * self.latestPredictedPeakCelsius
-        self.latestPredictedPeakCelsius = smoothedPeak
+        let smoothedPeak = alpha * neuralPeak + (1.0 - alpha) * smoothedPredictedPeak
+        smoothedPredictedPeak = smoothedPeak
+        let reportedPeak = max(safeTemp, smoothedPeak)
+        if latestPredictedPeakCelsius < safeTemp || NeuralTelemetryPublicationPolicy.shouldPublishPeak(
+            previous: latestPredictedPeakCelsius, next: reportedPeak
+        ) {
+            self.latestPredictedPeakCelsius = reportedPeak
+        }
 
         // 3. Cálculo de RPM autónomas
         let range = max(0, safeMaxRPM - safeMinRPM)
         let workloadFloor = safeMinRPM + range * filteredWorkload.category.targetPreRampFraction
 
-        // Factor predictivo neuronal
-        let neuralDemandFactor = min(max((smoothedPeak - 55.0) / 40.0, 0.0), 1.0)
+        // An uncertain forecast can add less preventive demand, while the
+        // measured temperature, workload floor and emergency paths retain
+        // their independent influence.
+        let confidenceAdjustedPeak = max(safeTemp,
+            safeTemp + (smoothedPeak - safeTemp) * validatedConfidence)
+        let neuralDemandFactor = min(max((confidenceAdjustedPeak - 55.0) / 40.0, 0.0), 1.0)
         let neuralRPM = safeMinRPM + range * neuralDemandFactor
 
         var rawTarget = min(max(workloadFloor, neuralRPM), safeMaxRPM)
 
-        // Factor de Batería (ahorro acústico a menos que sea crítico)
-        if isOnBattery && safeTemp < 80.0 {
+        // 4. Integración con el Estado Térmico Nativo de macOS (Apple Silicon Kernel Telemetry)
+        switch systemThermalPressure {
+        case .serious:
+            // macOS advierte de estrangulamiento térmico inminente: pre-rampear +15% de régimen preventivo
+            let thermalPressureBoost = range * 0.15
+            rawTarget = max(rawTarget, safeMinRPM + thermalPressureBoost)
+        case .critical:
+            // Emergencia térmica reportada por el kernel: máximas RPM solicitadas
+            rawTarget = safeMaxRPM
+        case .nominal, .fair:
+            break
+        @unknown default:
+            break
+        }
+
+        // Factor de Batería (ahorro acústico a menos que sea crítico o haya presión térmica)
+        if isOnBattery && safeTemp < 80.0 && systemThermalPressure != .serious && systemThermalPressure != .critical {
             rawTarget = safeMinRPM + (rawTarget - safeMinRPM) * 0.88
         }
 
-        // SALVAGUARDA FÍSICA: Si la temperatura supera 93°C, máxima potencia inmediata
-        if safeTemp >= 93.0 || (cpuTemp.isFinite && cpuTemp >= 95.0) {
+        // SALVAGUARDA FÍSICA: Si la temperatura supera 93°C, máximas RPM solicitadas
+        let isCriticalTemperature = safeTemp >= 93.0 || (cpuTemp.isFinite && cpuTemp >= 95.0)
+        if isCriticalTemperature {
             rawTarget = safeMaxRPM
         }
 
         let clampedTarget = min(max(rawTarget, safeMinRPM), safeMaxRPM)
 
-        // Suavizado acústico de RPM
-        let rpmAlpha = 0.35
+        // Suavizado acústico de RPM (en emergencias o calor crítico, respuesta inmediata)
+        let isEmergency = systemThermalPressure == .critical || isCriticalTemperature
+        let rpmAlpha = isEmergency ? 1.0 : (systemThermalPressure == .serious ? 0.60 : 0.35)
         let prevRPM = smoothedTargetRPM ?? clampedTarget
-        let finalTarget = rpmAlpha * clampedTarget + (1.0 - rpmAlpha) * prevRPM
+        let finalTarget = min(max(rpmAlpha * clampedTarget + (1.0 - rpmAlpha) * prevRPM,
+            safeMinRPM), safeMaxRPM)
         self.smoothedTargetRPM = finalTarget
 
-        let explanation = "🧠 IA Autónomo (\(filteredWorkload.category.rawValue)): \(filteredWorkload.primaryProcessName) · Pico estimado \(Int(smoothedPeak))°C · RPM Preventivas: \(Int(finalTarget))"
+        let pressureNote: String
+        switch systemThermalPressure {
+        case .serious: pressureNote = " · Presión SO: Moderada/Seria"
+        case .critical: pressureNote = " · Presión SO: Crítica (Máxima Potencia)"
+        default: pressureNote = ""
+        }
 
-        return (finalTarget, smoothedPeak, explanation)
+        let explanation = "🧠 IA Autónomo (\(filteredWorkload.category.rawValue)): \(filteredWorkload.primaryProcessName) · Pico estimado \(Int(reportedPeak))°C · RPM Preventivas: \(Int(finalTarget))\(pressureNote)"
+
+        return (finalTarget, reportedPeak, explanation)
     }
 
     public func trainNetwork(
@@ -676,11 +1046,13 @@ public final class ThermalNeuralBrain: ObservableObject {
         cpuUsage: Double,
         durationSeconds: Double,
         observedPeak: Double,
-        isOnBattery: Bool
+        isOnBattery: Bool,
+        hourOfDay: Int? = nil,
+        workloadFraction: Double? = nil
     ) {
         guard startTemp.isFinite, observedPeak.isFinite, observedPeak > 30.0 else { return }
 
-        let hour = Calendar.current.component(.hour, from: Date())
+        let hour = hourOfDay ?? Calendar.current.component(.hour, from: Date())
         let features = ThermalNeuralNetwork.extractFeatures(
             startTemp: startTemp,
             cpuTemp: cpuTemp,
@@ -689,9 +1061,10 @@ public final class ThermalNeuralBrain: ObservableObject {
             durationSeconds: durationSeconds,
             hourOfDay: hour,
             isOnBattery: isOnBattery,
-            workloadFraction: currentWorkload?.category.targetPreRampFraction ?? 0.5
+            workloadFraction: workloadFraction ?? currentWorkload?.category.targetPreRampFraction ?? 0.5
         )
         neuralNetwork.train(features: features, targetTempCelsius: observedPeak)
+        invalidateInferenceCache()
 
         pendingSavesCount += 1
         let now = Date()
@@ -709,10 +1082,31 @@ public final class ThermalNeuralBrain: ObservableObject {
     }
 
     private func saveNeuralWeights() {
-        guard persistenceEnabled else { return }
+        guard persistenceEnabled, neuralNetwork.isHealthy else { return }
         do {
             let data = try JSONEncoder().encode(neuralNetwork)
-            try data.write(to: saveURL, options: .atomic)
+            let url = saveURL
+            if !replacesBackupAfterReset,
+               let previous = try? NeuralModelPersistencePolicy.readValidatedSnapshot(from: url) {
+                try previous.data.write(to: backupURL, options: .atomic)
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600],
+                    ofItemAtPath: backupURL.path
+                )
+            }
+            try data.write(to: url, options: .atomic)
+            try FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: url.path
+            )
+            if replacesBackupAfterReset || (try? NeuralModelPersistencePolicy.readValidatedSnapshot(from: backupURL)) == nil {
+                try data.write(to: backupURL, options: .atomic)
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600],
+                    ofItemAtPath: backupURL.path
+                )
+            }
+            replacesBackupAfterReset = false
         } catch {
             AppLogger.learning.error("Error saving neural weights: \(error.localizedDescription)")
         }
@@ -720,29 +1114,47 @@ public final class ThermalNeuralBrain: ObservableObject {
 
     private func loadNeuralWeights() {
         guard persistenceEnabled else { return }
-        guard FileManager.default.fileExists(atPath: saveURL.path) else { return }
-        do {
-            let data = try Data(contentsOf: saveURL)
-            let decoded = try JSONDecoder().decode(ThermalNeuralNetwork.self, from: data)
-            if decoded.isHealthy {
-                self.neuralNetwork = decoded
-            } else {
-                quarantineCorruptedWeights(data: data)
-                self.neuralNetwork = ThermalNeuralNetwork()
+        if FileManager.default.fileExists(atPath: saveURL.path) {
+            do {
+                self.neuralNetwork = try NeuralModelPersistencePolicy.readValidatedSnapshot(from: saveURL).model
+                return
+            } catch {
+                AppLogger.learning.error("Corrupted neural weights detected, quarantining...")
+                quarantineCorruptedWeights()
             }
-        } catch {
-            AppLogger.learning.error("Corrupted neural weights detected, quarantining...")
-            if let data = try? Data(contentsOf: saveURL) {
-                quarantineCorruptedWeights(data: data)
-            }
-            self.neuralNetwork = ThermalNeuralNetwork()
         }
+
+        if let recovered = try? NeuralModelPersistencePolicy.readValidatedSnapshot(from: backupURL) {
+            self.neuralNetwork = recovered.model
+            saveNeuralWeights()
+            return
+        }
+
+        // Modelo incluido opcional, validado por esquema; no implica calibración de todos los chips
+        if storageDirectoryOverride == nil,
+           let bundledURL = Bundle.main.url(forResource: "neural_weights", withExtension: "json"),
+           let bundled = try? NeuralModelPersistencePolicy.readValidatedSnapshot(from: bundledURL) {
+            self.neuralNetwork = bundled.model
+            saveNeuralWeights()
+            return
+        }
+
+        self.neuralNetwork = ThermalNeuralNetwork()
     }
 
-    private func quarantineCorruptedWeights(data: Data) {
+    private func quarantineCorruptedWeights() {
         let timestamp = Int(Date().timeIntervalSince1970)
-        let quarantineURL = appSupportDir.appendingPathComponent("neural_weights_corrupted_\(timestamp).json")
-        try? data.write(to: quarantineURL, options: .atomic)
-        try? FileManager.default.removeItem(at: saveURL)
+        let quarantineURL = appSupportDir.appendingPathComponent("neural_weights_corrupted_\(timestamp)_\(UUID().uuidString).json")
+        do {
+            // Move the original rather than reading/copying it again. Preserve
+            // it in place if quarantine fails instead of discarding evidence.
+            try FileManager.default.moveItem(at: saveURL, to: quarantineURL)
+            try? FileManager.default.setAttributes(
+                [.posixPermissions: 0o600],
+                ofItemAtPath: quarantineURL.path
+            )
+        } catch {
+            AppLogger.learning.error("Could not quarantine neural weights: \(error.localizedDescription, privacy: .private)")
+        }
     }
 }

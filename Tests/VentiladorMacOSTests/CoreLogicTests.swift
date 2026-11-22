@@ -1,11 +1,35 @@
 import XCTest
 import CryptoKit
+import ServiceManagement
 @testable import VentiladorMacOS
 @testable import VentiladorSMCCore
 @testable import VentiladorXPCProtocol
 @testable import VentiladorUpdateCore
 
 final class CoreLogicTests: XCTestCase {
+    func testAppMetadataHasSafeNonEmptyFallbacks() {
+        XCTAssertFalse(AppMetadata.version.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        XCTAssertFalse(AppMetadata.build.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+    }
+
+    func testShortcutProfileResolutionRejectsEmptyAndPrefersExactMatches() {
+        let profiles = [
+            FanControlProfile(name: "Inteligente"),
+            FanControlProfile(name: "Inteligente Gamer"),
+            FanControlProfile(name: "Silencioso")
+        ]
+
+        XCTAssertNil(FanAutomationBridge.profile(named: "   ", in: profiles))
+        XCTAssertEqual(
+            FanAutomationBridge.profile(named: " inteligente ", in: profiles)?.name,
+            "Inteligente"
+        )
+        XCTAssertEqual(
+            FanAutomationBridge.profile(named: "gamer", in: profiles)?.name,
+            "Inteligente Gamer"
+        )
+    }
+
     func testFanPercentageIsClamped() {
         var fan = Fan(
             id: 0,
@@ -90,7 +114,7 @@ final class CoreLogicTests: XCTestCase {
                 name: "GPU",
                 category: .gpu,
                 temperature: 58,
-                icon: "personalhotspot"
+                icon: "square.stack.3d.up.fill"
             ),
             TemperatureSensor(
                 id: "battery-1",
@@ -114,39 +138,257 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(metrics[2].temperature, 32, accuracy: 0.000_001)
     }
 
-    func testPhysicalMapKeepsBatteryAndAmbientSeparated() {
-        for width in [650.0, 900.0, 1_280.0, 1_600.0] {
-            let componentWidth = min(max(width * 0.135, 104), 150)
-            let layout = MotherboardBottomRowLayout(
-                availableWidth: width,
-                componentWidth: componentWidth,
-                hasAmbient: true
-            )
+    func testPhysicalMapFitsActualCompactCanvasWithoutOverlaps() {
+        // These are canvas sizes after the dashboard's and map's padding,
+        // including the actual 578 × 358 pt minimum rather than the 650 pt deck.
+        for width in [578.0, 600.0, 650.0, 800.0, 900.0, 1_280.0, 1_600.0] {
+            for height in [358.0, 390.0, 480.0, 720.0, 1_000.0] {
+                for hasAmbient in [false, true] {
+                    let size = CGSize(width: width, height: height)
+                    let layout = MotherboardMapLayout(size: size, hasAmbient: hasAmbient)
+                    var rectangles = [
+                        layout.leftFan, layout.rightFan, layout.memory, layout.ssd,
+                        layout.cpu, layout.gpu, layout.battery
+                    ]
+                    if let ambient = layout.ambient { rectangles.append(ambient) }
+                    let context = "canvas \(size), ambient \(hasAmbient)"
 
-            XCTAssertGreaterThanOrEqual(
-                layout.horizontalGap(toAmbientWithWidth: componentWidth) ?? -1,
-                24
-            )
-            XCTAssertEqual(
-                layout.batteryCenterX + (layout.ambientCenterX ?? 0),
-                width,
-                accuracy: 0.000_001
-            )
+                    for rect in rectangles {
+                        XCTAssertGreaterThanOrEqual(rect.minX, 0, context)
+                        XCTAssertGreaterThanOrEqual(rect.minY, 0, context)
+                        XCTAssertLessThanOrEqual(rect.maxX, width, context)
+                        XCTAssertLessThanOrEqual(rect.maxY, height, context)
+                    }
+                    for (index, rect) in rectangles.enumerated() {
+                        for other in rectangles.dropFirst(index + 1) {
+                            XCTAssertFalse(rect.intersects(other), context)
+                            let horizontalGap = max(rect.minX - other.maxX, other.minX - rect.maxX)
+                            let verticalGap = max(rect.minY - other.maxY, other.minY - rect.maxY)
+                            XCTAssertGreaterThanOrEqual(
+                                max(horizontalGap, verticalGap),
+                                MotherboardMapLayout.minimumSeparation - 0.000_001,
+                                "\(context): \(rect) versus \(other)"
+                            )
+                        }
+                    }
+                }
+            }
         }
-
-        let withoutAmbient = MotherboardBottomRowLayout(
-            availableWidth: 900,
-            componentWidth: 121.5,
-            hasAmbient: false
-        )
-        XCTAssertNil(withoutAmbient.ambientCenterX)
-        XCTAssertEqual(withoutAmbient.batteryCenterX, 450, accuracy: 0.000_001)
     }
 
-    func testPhysicalMapUsesMirroredHorizontalAnchors() {
-        XCTAssertEqual(MotherboardNodeGrid.leftFanX + MotherboardNodeGrid.rightFanX, 1, accuracy: 0.000_001)
-        XCTAssertEqual(MotherboardNodeGrid.memoryX + MotherboardNodeGrid.ssdX, 1, accuracy: 0.000_001)
-        XCTAssertEqual(MotherboardNodeGrid.cpuX + MotherboardNodeGrid.gpuX, 1, accuracy: 0.000_001)
+    func testPhysicalMapKeepsPairedNodesAndMarginsMirrored() {
+        for size in [CGSize(width: 578, height: 358), CGSize(width: 900, height: 650), CGSize(width: 1_600, height: 1_000)] {
+            for hasAmbient in [false, true] {
+                let layout = MotherboardMapLayout(size: size, hasAmbient: hasAmbient)
+                for (left, right) in [(layout.leftFan, layout.rightFan), (layout.memory, layout.ssd), (layout.cpu, layout.gpu)] {
+                    XCTAssertEqual(left.midX + right.midX, size.width, accuracy: 0.000_001)
+                    XCTAssertEqual(left.midY, right.midY, accuracy: 0.000_001)
+                    XCTAssertEqual(left.size, right.size)
+                }
+                XCTAssertEqual(layout.leftFan.minX, size.width - layout.rightFan.maxX, accuracy: 0.000_001)
+                XCTAssertEqual(layout.memory.minY, size.height - layout.battery.maxY, accuracy: 0.000_001)
+                if let ambient = layout.ambient {
+                    XCTAssertEqual(layout.battery.midX + ambient.midX, size.width, accuracy: 0.000_001)
+                    XCTAssertEqual(layout.battery.size, ambient.size)
+                    XCTAssertGreaterThanOrEqual(ambient.minX - layout.battery.maxX, 24 - 0.000_001)
+                } else {
+                    XCTAssertEqual(layout.battery.midX, size.width / 2, accuracy: 0.000_001)
+                }
+            }
+        }
+    }
+
+    func testDashboardAnimationsStopWhenNotActivelyPresented() {
+        XCTAssertFalse(DashboardAnimationPolicy.allowsLiveAnimation(
+            isDashboardActive: false,
+            reduceMotionEnabled: false
+        ))
+        XCTAssertFalse(DashboardAnimationPolicy.shouldPulseLearningIndicator(
+            isDashboardActive: false,
+            isObserving: true,
+            reduceMotionEnabled: false
+        ))
+        XCTAssertTrue(DashboardAnimationPolicy.shouldPulseLearningIndicator(
+            isDashboardActive: true,
+            isObserving: true,
+            reduceMotionEnabled: false
+        ))
+    }
+
+    func testDashboardAnimationsRespectReduceMotion() {
+        XCTAssertFalse(DashboardAnimationPolicy.allowsLiveAnimation(
+            isDashboardActive: true,
+            reduceMotionEnabled: true
+        ))
+        XCTAssertFalse(DashboardAnimationPolicy.shouldPulseLearningIndicator(
+            isDashboardActive: true,
+            isObserving: true,
+            reduceMotionEnabled: true
+        ))
+        XCTAssertFalse(DashboardAnimationPolicy.shouldPulseLearningIndicator(
+            isDashboardActive: true,
+            isObserving: false,
+            reduceMotionEnabled: false
+        ))
+    }
+
+    func testEveryControlledModeUsesTheRequiredSafetyPaths() {
+        XCTAssertFalse(FanControlModePolicy.requiresActiveControl(.auto))
+        XCTAssertTrue(FanControlModePolicy.requiresActiveControl(.manual))
+        XCTAssertTrue(FanControlModePolicy.requiresActiveControl(.smart))
+        XCTAssertTrue(FanControlModePolicy.requiresActiveControl(.gamer))
+
+        XCTAssertFalse(FanControlModePolicy.usesAdaptiveTarget(.auto))
+        XCTAssertFalse(FanControlModePolicy.usesAdaptiveTarget(.manual))
+        XCTAssertTrue(FanControlModePolicy.usesAdaptiveTarget(.smart))
+        XCTAssertTrue(FanControlModePolicy.usesAdaptiveTarget(.gamer))
+    }
+
+    func testThermalTelemetryFailSafeIgnoresFanOnlySuccess() {
+        XCTAssertEqual(
+            ThermalTelemetryFreshnessPolicy.validTemperatureReadCount([
+                61, nil, .nan, 130, 74
+            ]),
+            2
+        )
+        XCTAssertFalse(ThermalTelemetryFreshnessPolicy.shouldEnterFailSafe(
+            hasControlledFans: false,
+            attemptedTemperatureReads: 8,
+            successfulTemperatureReads: 0,
+            consecutiveFailures: 9,
+            secondsSinceLastSuccess: 90
+        ))
+        XCTAssertFalse(ThermalTelemetryFreshnessPolicy.shouldEnterFailSafe(
+            hasControlledFans: true,
+            attemptedTemperatureReads: 8,
+            successfulTemperatureReads: 1,
+            consecutiveFailures: 9,
+            secondsSinceLastSuccess: 90
+        ))
+        XCTAssertTrue(ThermalTelemetryFreshnessPolicy.shouldEnterFailSafe(
+            hasControlledFans: true,
+            attemptedTemperatureReads: 8,
+            successfulTemperatureReads: 0,
+            consecutiveFailures: 3,
+            secondsSinceLastSuccess: 12
+        ))
+        XCTAssertTrue(ThermalTelemetryFreshnessPolicy.shouldEnterFailSafe(
+            hasControlledFans: true,
+            attemptedTemperatureReads: 8,
+            successfulTemperatureReads: 0,
+            consecutiveFailures: 1,
+            secondsSinceLastSuccess: 16
+        ))
+        XCTAssertTrue(ThermalTelemetryFreshnessPolicy.isStale(
+            attemptedTemperatureReads: 8,
+            successfulTemperatureReads: 0,
+            consecutiveFailures: 3,
+            secondsSinceLastSuccess: 12
+        ))
+        XCTAssertFalse(ThermalTelemetryFreshnessPolicy.isStale(
+            attemptedTemperatureReads: 8,
+            successfulTemperatureReads: 1,
+            consecutiveFailures: 9,
+            secondsSinceLastSuccess: 90
+        ))
+    }
+
+    func testThermalStatusNeverClaimsStabilityForMissingOrStaleData() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        XCTAssertTrue(
+            ThermalStatusPolicy.summary(snapshot: nil, now: now)
+                .contains("No hay telemetría")
+        )
+
+        let stale = ThermalStatusSnapshot(
+            timestamp: now.addingTimeInterval(-61),
+            compositeTemperature: 48,
+            maximumTemperature: 52,
+            actualFanRPMs: [2_400],
+            mode: .auto,
+            profileName: "Equilibrado"
+        )
+        let staleSummary = ThermalStatusPolicy.summary(snapshot: stale, now: now)
+        XCTAssertTrue(staleSummary.contains("No hay datos térmicos recientes"))
+        XCTAssertTrue(staleSummary.contains("no puede confirmar"))
+
+        let elevated = ThermalStatusSnapshot(
+            timestamp: now,
+            compositeTemperature: 72,
+            maximumTemperature: 82,
+            actualFanRPMs: [3_000, 3_400],
+            mode: .gamer,
+            profileName: "Gamer"
+        )
+        let elevatedSummary = ThermalStatusPolicy.summary(snapshot: elevated, now: now)
+        XCTAssertTrue(elevatedSummary.contains("82.0 °C"))
+        XCTAssertTrue(elevatedSummary.contains("elevado"))
+        XCTAssertTrue(elevatedSummary.contains("3200 RPM"))
+        XCTAssertTrue(elevatedSummary.contains("Modo Gamer"))
+    }
+
+    func testThermalStatusPublicationIsThrottledButModeChangesAreImmediate() {
+        let now = Date(timeIntervalSince1970: 1_700_000_000)
+        let previous = ThermalStatusSnapshot(
+            timestamp: now.addingTimeInterval(-10),
+            compositeTemperature: 50,
+            maximumTemperature: 55,
+            actualFanRPMs: [2_400],
+            mode: .auto,
+            profileName: "Equilibrado"
+        )
+        let unchanged = ThermalStatusSnapshot(
+            timestamp: now,
+            compositeTemperature: 50.2,
+            maximumTemperature: 55.2,
+            actualFanRPMs: [2_450],
+            mode: .auto,
+            profileName: "Equilibrado"
+        )
+        XCTAssertFalse(ThermalStatusPolicy.shouldPublish(
+            previous: previous,
+            next: unchanged,
+            now: now
+        ))
+
+        let changedMode = ThermalStatusSnapshot(
+            timestamp: now,
+            compositeTemperature: 50.2,
+            maximumTemperature: 55.2,
+            actualFanRPMs: [2_450],
+            mode: .gamer,
+            profileName: "Gamer"
+        )
+        XCTAssertTrue(ThermalStatusPolicy.shouldPublish(
+            previous: previous,
+            next: changedMode,
+            now: now
+        ))
+        XCTAssertTrue(ThermalStatusPolicy.shouldPublish(
+            previous: nil,
+            next: unchanged,
+            now: now
+        ))
+    }
+
+    func testShortcutBridgeKeepsOnlyTheLatestRequestedControl() throws {
+        let suiteName = "VentiladorMacOSTests.shortcuts.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        FanAutomationBridge.enqueue(action: .maximum, defaults: defaults)
+        XCTAssertEqual(
+            defaults.string(forKey: FanAutomationBridge.pendingActionKey),
+            FanAutomationAction.maximum.rawValue
+        )
+
+        let profileID = UUID()
+        FanAutomationBridge.enqueue(profileID: profileID, defaults: defaults)
+        XCTAssertNil(defaults.string(forKey: FanAutomationBridge.pendingActionKey))
+        XCTAssertEqual(
+            defaults.string(forKey: FanAutomationBridge.pendingProfileIDKey),
+            profileID.uuidString
+        )
     }
 
     func testSMCValidationRejectsMalformedInput() {
@@ -214,6 +456,77 @@ final class CoreLogicTests: XCTestCase {
             history: history,
             secondsAhead: .infinity
         ))
+    }
+
+    func testTrajectoryAnticipatesCredibleHeatingWithoutReactingToNoise() {
+        let rapidRise = ThermalTrajectoryPolicy.assess(
+            currentTemperature: 66,
+            predictedTemperature30s: 70,
+            slopePerMinute: 4,
+            confidence: 0.92
+        )
+        XCTAssertTrue(rapidRise.isActivelyAnticipating)
+        XCTAssertGreaterThan(rapidRise.anticipatoryFloorFraction, 0.35)
+        XCTAssertLessThanOrEqual(rapidRise.anticipatoryFloorFraction, 0.80)
+
+        let weakFit = ThermalTrajectoryPolicy.assess(
+            currentTemperature: 66,
+            predictedTemperature30s: 72,
+            slopePerMinute: 5,
+            confidence: 0.30
+        )
+        XCTAssertFalse(weakFit.isActivelyAnticipating)
+
+        let cooling = ThermalTrajectoryPolicy.assess(
+            currentTemperature: 70,
+            predictedTemperature30s: 67,
+            slopePerMinute: -6,
+            confidence: 0.98
+        )
+        XCTAssertFalse(cooling.isActivelyAnticipating)
+    }
+
+    func testAdaptiveControllerFiltersFirstSampleAndRespondsToRealTrend() {
+        let controller = ThermalAIController()
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let firstTarget = controller.computeTargetSpeed(
+            currentTemp: 60,
+            minRPM: 2_000,
+            maxRPM: 6_000,
+            now: start
+        )
+        XCTAssertEqual(controller.filteredSlopePerSecond, 0, accuracy: 0.000_001)
+
+        let risingTarget = controller.computeTargetSpeed(
+            currentTemp: 61,
+            minRPM: 2_000,
+            maxRPM: 6_000,
+            now: start.addingTimeInterval(4)
+        )
+        XCTAssertEqual(controller.filteredSlopePerSecond, 0.0875, accuracy: 0.000_001)
+        XCTAssertGreaterThan(risingTarget, firstTarget)
+    }
+
+    func testAdaptiveControllerUsesBoundedTrajectoryFloorAndFailsSafe() {
+        let controller = ThermalAIController()
+        let target = controller.computeTargetSpeed(
+            currentTemp: 50,
+            minRPM: 2_000,
+            maxRPM: 6_000,
+            trajectoryFloorFraction: 0.40,
+            trajectorySlopePerSecond: 0.08,
+            trajectoryConfidence: 0.90,
+            now: Date(timeIntervalSince1970: 1_700_000_000)
+        )
+        XCTAssertGreaterThanOrEqual(target, 3_600)
+        XCTAssertEqual(
+            controller.computeTargetSpeed(
+                currentTemp: .nan,
+                minRPM: 2_000,
+                maxRPM: 6_000
+            ),
+            6_000
+        )
     }
 
     func testHottestSensorDrivesControlAndCategoryPresentation() {
@@ -306,7 +619,7 @@ final class CoreLogicTests: XCTestCase {
     func testThermalEmergencyOverridesBatteryLimits() {
         let budget = ThermalBudgetManager.calculate(
             batteryLevel: 0.05,
-            isCharging: false,
+            isOnExternalPower: false,
             currentTemp: 90
         )
 
@@ -316,7 +629,7 @@ final class CoreLogicTests: XCTestCase {
 
         let invalidSensorBudget = ThermalBudgetManager.calculate(
             batteryLevel: .nan,
-            isCharging: false,
+            isOnExternalPower: false,
             currentTemp: .nan
         )
         XCTAssertEqual(invalidSensorBudget.maxRPMFraction, 1)
@@ -423,15 +736,15 @@ final class CoreLogicTests: XCTestCase {
     }
 
     func testWatchdogMonotonicElapsedPolicyRejectsInvalidDurations() {
-        XCTAssertFalse(FanWatchdogPolicy.shouldRestoreAutomatic(
+        XCTAssertTrue(FanWatchdogPolicy.shouldRestoreAutomatic(
             manualFanCount: 1,
             elapsed: -1
         ))
-        XCTAssertFalse(FanWatchdogPolicy.shouldRestoreAutomatic(
+        XCTAssertTrue(FanWatchdogPolicy.shouldRestoreAutomatic(
             manualFanCount: 1,
             elapsed: .nan
         ))
-        XCTAssertFalse(FanWatchdogPolicy.shouldRestoreAutomatic(
+        XCTAssertTrue(FanWatchdogPolicy.shouldRestoreAutomatic(
             manualFanCount: 1,
             elapsed: 12
         ))
@@ -458,6 +771,21 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(PowerTransitionSafetyPolicy.isActive(remainingSeconds: 0.001))
         XCTAssertFalse(PowerTransitionSafetyPolicy.isActive(remainingSeconds: 0))
         XCTAssertFalse(PowerTransitionSafetyPolicy.isActive(remainingSeconds: .infinity))
+    }
+
+    func testFanRPMRangeRejectsMalformedHardwareAndClampsSafeTargets() {
+        XCTAssertTrue(FanRPMRangePolicy.isValid(minimumRPM: 1_000, maximumRPM: 6_000))
+        XCTAssertFalse(FanRPMRangePolicy.isValid(minimumRPM: 6_000, maximumRPM: 1_000))
+        XCTAssertFalse(FanRPMRangePolicy.isValid(minimumRPM: -.infinity, maximumRPM: 6_000))
+        XCTAssertNil(FanRPMRangePolicy.clamped(3_000, minimumRPM: 6_000, maximumRPM: 1_000))
+        XCTAssertEqual(
+            FanRPMRangePolicy.clamped(100, minimumRPM: 1_000, maximumRPM: 6_000),
+            1_000
+        )
+        XCTAssertEqual(
+            FanRPMRangePolicy.clamped(7_000, minimumRPM: 1_000, maximumRPM: 6_000),
+            6_000
+        )
     }
 
     func testLeaseStatusRoundTripsForReconciliation() throws {
@@ -493,6 +821,35 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertNil(FanControlBundleLayout.mainExecutableURL(forHelperExecutable: impersonator))
     }
 
+    func testPrivilegedHelperBundleLayoutAcceptsStandardMacOSLocation() {
+        let helper = URL(fileURLWithPath: "/Applications/VentiladorMacOS.app/Contents/MacOS/\(FanControlXPC.helperIdentifier)")
+        XCTAssertEqual(
+            FanControlBundleLayout.mainExecutableURL(forHelperExecutable: helper)?.path,
+            "/Applications/VentiladorMacOS.app/Contents/MacOS/VentiladorMacOS"
+        )
+    }
+
+    func testServiceManagementRecoveryOnlyRefreshesKnownRegistrationErrors() {
+        let invalidSignature = NSError(
+            domain: SMAppServiceErrorDomain,
+            code: Int(kSMErrorInvalidSignature)
+        )
+        let invalidPlist = NSError(
+            domain: SMAppServiceErrorDomain,
+            code: Int(kSMErrorInvalidPlist)
+        )
+        let denied = NSError(
+            domain: SMAppServiceErrorDomain,
+            code: Int(kSMErrorLaunchDeniedByUser)
+        )
+        let unrelated = NSError(domain: NSCocoaErrorDomain, code: 1)
+
+        XCTAssertTrue(SMAppServiceRecoveryPolicy.shouldRefreshRegistration(invalidSignature))
+        XCTAssertTrue(SMAppServiceRecoveryPolicy.shouldRefreshRegistration(invalidPlist))
+        XCTAssertFalse(SMAppServiceRecoveryPolicy.shouldRefreshRegistration(denied))
+        XCTAssertFalse(SMAppServiceRecoveryPolicy.shouldRefreshRegistration(unrelated))
+    }
+
     func testPrivilegedClientIdentityRequiresExactPathHashAndUser() {
         let expectedHash = Data([0x10, 0x20, 0x30])
         let expectedPath = "/Applications/VentiladorMacOS.app/Contents/MacOS/VentiladorMacOS"
@@ -525,7 +882,8 @@ final class CoreLogicTests: XCTestCase {
         ))
         XCTAssertTrue(FanAutomaticStatePolicy.isVerifiedAutomatic(
             observedMode: 3,
-            observedForceBit: nil
+            observedForceBit: nil,
+            forceKeyConfirmedAbsent: true
         ))
         XCTAssertFalse(FanAutomaticStatePolicy.isVerifiedAutomatic(
             observedMode: 1,
@@ -828,6 +1186,17 @@ final class CoreLogicTests: XCTestCase {
             predictiveMAECelsius: nil,
             predictiveBiasCelsius: nil,
             predictiveValidatedConfidence: 0,
+            hardwareCalibration: MacModelThermalCalibrationPolicy.profile(
+                modelIdentifier: "TestMac",
+                fanCount: 1,
+                historicalRiskScore: 0,
+                ambientOffset: 0
+            ),
+            controlEvaluation: .empty,
+            adaptiveSafetyFallbackActive: false,
+            maximumProcessRSSMB: 0,
+            activeWorkloadCPUFraction: 0,
+            gpuWorkloadEvidence: false,
             history: [:]
         )
         let archive = workspace.appendingPathComponent("support.zip")
@@ -914,8 +1283,8 @@ final class CoreLogicTests: XCTestCase {
             isBuiltIn: false
         )
         let sensors = [
-            TemperatureSensor(id: "cpu", name: "CPU", category: .cpu, temperature: 60, icon: "cpu"),
-            TemperatureSensor(id: "gpu", name: "GPU", category: .gpu, temperature: 72, icon: "gpu")
+            TemperatureSensor(id: "HID_cpu", name: "CPU", category: .cpu, temperature: 60, icon: "cpu"),
+            TemperatureSensor(id: "HID_gpu", name: "GPU", category: .gpu, temperature: 72, icon: "gpu")
         ]
         XCTAssertEqual(
             profile.targetFraction(sensors: sensors, compositeTemperature: 55) ?? -1,
@@ -994,10 +1363,10 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(AppleSiliconGeneration.detect(from: "Apple M9 Ultra"), .mSeries)
     }
 
-    func testCompatibilityRequiresMacOS27() {
+    func testCompatibilityRequiresMacOS27OrLater() {
         XCTAssertFalse(SystemCompatibilityReport.supports(osMajorVersion: 26))
         XCTAssertTrue(SystemCompatibilityReport.supports(osMajorVersion: 27))
-        XCTAssertFalse(SystemCompatibilityReport.supports(osMajorVersion: 28))
+        XCTAssertTrue(SystemCompatibilityReport.supports(osMajorVersion: 28))
     }
 
     func testStoppedFanStateIsExplicit() {
@@ -1020,6 +1389,7 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertTrue(agreement.contains("XPC"))
         XCTAssertTrue(agreement.contains("watchdog"))
         XCTAssertTrue(agreement.contains("regresión online"))
+        XCTAssertFalse(agreement.contains("Foundation Models"))
         XCTAssertTrue(agreement.contains("llavero"))
         XCTAssertFalse(UserAgreement.version.isEmpty)
     }
@@ -1040,7 +1410,7 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual("Vista".localized, "View")
         XCTAssertEqual("Mixto".localized, "Mixed")
         XCTAssertEqual("Objetivo: %d RPM".localized(3000), "Target: 3000 RPM")
-        XCTAssertEqual("%d %% Confianza IA".localized(87), "87% AI confidence")
+        XCTAssertEqual("%d %% Progreso de muestras IA".localized(87), "87% AI sample progress")
         XCTAssertEqual("%d pasadas neuronales".localized(261), "261 neural passes")
         XCTAssertEqual("Excelente".localized, "Excellent")
 
@@ -1113,6 +1483,19 @@ final class CoreLogicTests: XCTestCase {
     }
 
     @MainActor
+    func testGamerActivationAppliesToEveryFanAndSelectsItsProfile() {
+        let monitor = FanMonitorService(previewMode: true)
+
+        monitor.activateGamerMode()
+
+        XCTAssertTrue(monitor.isThermalTelemetryFresh)
+        XCTAssertFalse(monitor.fans.isEmpty)
+        XCTAssertTrue(monitor.fans.allSatisfy { $0.mode == .gamer })
+        XCTAssertTrue(monitor.fans.allSatisfy { $0.targetRPM != nil })
+        XCTAssertEqual(monitor.profileStore.selectedProfile?.name, "Gamer")
+    }
+
+    @MainActor
     func testPreviewLearningNeverReadsOrWritesPersistentState() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("VentiladorPreviewIsolation-\(UUID().uuidString)", isDirectory: true)
@@ -1157,7 +1540,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1171,7 +1554,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: true,
             isBatteryPowered: true,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1185,7 +1568,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: true,
             isLowPowerModeEnabled: true,
             isBatteryPowered: true,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1200,7 +1583,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1215,7 +1598,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: 3.5
         )
@@ -1230,7 +1613,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: 0.2
         )
@@ -1244,7 +1627,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: 60.0
         )
@@ -1259,7 +1642,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: true,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1274,7 +1657,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: true,
             isBatteryPowered: true,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1289,7 +1672,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: true,
-            isCharging: false,
+            isOnExternalPower: false,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1304,7 +1687,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: true,
+            isOnExternalPower: true,
             heavyProcessDetected: true,
             configuredForegroundInterval: nil
         )
@@ -1319,7 +1702,7 @@ final class CoreLogicTests: XCTestCase {
             hasControlledFans: false,
             isLowPowerModeEnabled: false,
             isBatteryPowered: false,
-            isCharging: true,
+            isOnExternalPower: true,
             heavyProcessDetected: false,
             configuredForegroundInterval: nil
         )
@@ -1384,7 +1767,7 @@ final class CoreLogicTests: XCTestCase {
 
     @MainActor
     func testCoolingProfileStoreSearchAndDefaults() {
-        let store = CoolingProfileStore()
+        let store = CoolingProfileStore(persistenceEnabled: false)
         XCTAssertFalse(store.profiles.isEmpty)
         XCTAssertNotNil(store.selectedProfile)
 
@@ -1418,9 +1801,9 @@ final class CoreLogicTests: XCTestCase {
 
     func testSensorRuleSourceCalculations() {
         let sensors = [
-            TemperatureSensor(id: "cpu-1", name: "CPU 1", category: .cpu, temperature: 65, icon: "cpu"),
-            TemperatureSensor(id: "gpu-1", name: "GPU 1", category: .gpu, temperature: 55, icon: "personalhotspot"),
-            TemperatureSensor(id: "bat-1", name: "Batería", category: .battery, temperature: 33, icon: "battery.100")
+            TemperatureSensor(id: "HID_cpu-1", name: "CPU 1", category: .cpu, temperature: 65, icon: "cpu"),
+            TemperatureSensor(id: "HID_gpu-1", name: "GPU 1", category: .gpu, temperature: 55, icon: "square.stack.3d.up.fill"),
+            TemperatureSensor(id: "HID_bat-1", name: "Batería", category: .battery, temperature: 33, icon: "battery.100")
         ]
 
         let compositeRule = SensorFanRule(
@@ -1512,6 +1895,19 @@ final class CoreLogicTests: XCTestCase {
             bundleID: "com.valvesoftware.steam",
             localizedName: "Steam"
         ))
+        XCTAssertTrue(ProcessTreeInspectionPolicy.isLikelyTranslatedGameExecutable(
+            "Hellblade2-Win64-Shipping.exe"
+        ))
+        XCTAssertTrue(ProcessTreeInspectionPolicy.isGamingOrEmulator(
+            bundleID: nil,
+            localizedName: "Hellblade2-Win64-Shipping.exe"
+        ))
+        XCTAssertFalse(ProcessTreeInspectionPolicy.isLikelyTranslatedGameExecutable(
+            "winedevice.exe"
+        ))
+        XCTAssertFalse(ProcessTreeInspectionPolicy.isLikelyTranslatedGameExecutable(
+            "explorer.exe"
+        ))
         // Regular apps must not be detected as gaming
         XCTAssertFalse(ProcessTreeInspectionPolicy.isGamingOrEmulator(
             bundleID: "com.apple.Safari",
@@ -1558,7 +1954,7 @@ final class CoreLogicTests: XCTestCase {
             appName: "CrossOver",
             recommendedPreRampRPM: 5200,
             expectedPeakTemp: 95,
-            expectedTimeToHeat: 30,
+            predictionHorizon: 30,
             confidence: 0.15,
             isComboEffect: false,
             comboPartnerName: nil,
@@ -1577,7 +1973,7 @@ final class CoreLogicTests: XCTestCase {
             appName: "Xcode",
             recommendedPreRampRPM: 3500,
             expectedPeakTemp: 95,
-            expectedTimeToHeat: 30,
+            predictionHorizon: 30,
             confidence: 0.15,
             isComboEffect: false,
             comboPartnerName: nil,
@@ -1619,7 +2015,7 @@ final class CoreLogicTests: XCTestCase {
             appName: "007FirstLight",
             recommendedPreRampRPM: 6200,
             expectedPeakTemp: 98,
-            expectedTimeToHeat: 25,
+            predictionHorizon: 25,
             confidence: 0.20,
             isComboEffect: false,
             comboPartnerName: nil,
@@ -1675,13 +2071,14 @@ final class CoreLogicTests: XCTestCase {
 
         // 3. Online training convergence test
         let targetTemp = 92.5
-        for _ in 0..<20 {
+        for _ in 0..<50 {
             network.train(features: features, targetTempCelsius: targetTemp)
         }
 
         let trainedPred = network.predict(features: features)
         XCTAssertTrue(trainedPred.isFinite)
         XCTAssertGreaterThan(network.trainingSampleCount, 0)
+        XCTAssertLessThan(abs(trainedPred - targetTemp), abs(initialPred - targetTemp), "Trained neural network should move closer to target")
         XCTAssertLessThan(abs(trainedPred - targetTemp), 30.0, "Trained neural network should move closer to target")
     }
 
@@ -1734,6 +2131,56 @@ final class CoreLogicTests: XCTestCase {
             thermalSlope: 0.0
         )
         XCTAssertEqual(idleClassification.category, .idle)
+
+        let risingClassification = AutonomousWorkloadClassifier.classify(
+            activeBundleIDs: ["com.apple.finder"],
+            appNames: ["com.apple.finder": "Finder"],
+            totalGameOrHeavyCPU: 2.0,
+            maxProcessRSSMB: 80.0,
+            gpuTemperature: 40.0,
+            cpuTemperature: 45.0,
+            thermalSlope: 0.06
+        )
+        XCTAssertEqual(risingClassification.category, .productivity)
+    }
+
+    func testNeuralTelemetryPublishesOnlyMeaningfulChanges() {
+        let baseline = AutonomousWorkloadClassification(
+            category: .productivity,
+            confidence: 0.75,
+            primaryProcessName: "Safari",
+            reason: "Carga ligera",
+            isHeuristicallyBoosted: false
+        )
+        let noise = AutonomousWorkloadClassification(
+            category: .productivity,
+            confidence: 0.76,
+            primaryProcessName: "Safari",
+            reason: "CPU cambió mínimamente",
+            isHeuristicallyBoosted: false
+        )
+        XCTAssertFalse(NeuralTelemetryPublicationPolicy.shouldPublishWorkload(
+            previous: baseline,
+            next: noise
+        ))
+        XCTAssertTrue(NeuralTelemetryPublicationPolicy.shouldPublishWorkload(
+            previous: baseline,
+            next: AutonomousWorkloadClassification(
+                category: .heavyCompute,
+                confidence: 0.90,
+                primaryProcessName: "Xcode",
+                reason: "Compilación",
+                isHeuristicallyBoosted: false
+            )
+        ))
+        XCTAssertFalse(NeuralTelemetryPublicationPolicy.shouldPublishPeak(
+            previous: 70,
+            next: 70.1
+        ))
+        XCTAssertTrue(NeuralTelemetryPublicationPolicy.shouldPublishPeak(
+            previous: 70,
+            next: 70.3
+        ))
     }
 
     func testWorkloadHysteresisFilter() {
@@ -1765,9 +2212,11 @@ final class CoreLogicTests: XCTestCase {
 
         let out3 = filter.update(raw: idle)
         XCTAssertEqual(out3.category, .gaming3D)
+        XCTAssertLessThan(out3.confidence, out2.confidence)
 
         let out4 = filter.update(raw: idle)
         XCTAssertEqual(out4.category, .gaming3D)
+        XCTAssertLessThan(out4.confidence, out3.confidence)
 
         let out5 = filter.update(raw: idle)
         XCTAssertEqual(out5.category, .gaming3D)
@@ -1832,6 +2281,7 @@ final class CoreLogicTests: XCTestCase {
         profile.observationCount = 4
         profile.confidence = 0.4
         profile.avgPeakTemp = 76
+        profile.avgTimeToHeat = 60
         profile.lastSeen = Date()
         first.sortedProfiles = [profile]
         first.pidTracker.totalCycles = 111
@@ -1905,6 +2355,11 @@ final class CoreLogicTests: XCTestCase {
         XCTAssertEqual(ProcessMonitoringPolicy.interval(isPresentationActive: true, isBatteryPowered: false), 8)
         XCTAssertEqual(ProcessMonitoringPolicy.interval(isPresentationActive: false, isBatteryPowered: false), 20)
         XCTAssertEqual(ProcessMonitoringPolicy.interval(isPresentationActive: false, isBatteryPowered: true), 45)
+        XCTAssertEqual(ProcessMonitoringPolicy.interval(
+            isPresentationActive: false,
+            isBatteryPowered: false,
+            hasTranslationLayer: true
+        ), 8)
     }
 
     func testRPMHistoryDownsamplingPreservesControlSpike() {
@@ -1932,4 +2387,638 @@ final class CoreLogicTests: XCTestCase {
         let highTempFraction = gamerProfile?.targetFraction(sensors: [sensor], compositeTemperature: 82.0)
         XCTAssertEqual(highTempFraction, 1.0, "Gamer profile must reach 100% fan at 82°C")
     }
+
+    func testCriticalFreshnessRejectsAmbientWhenCPUOrGPUIsStale() {
+        let now = Date()
+        let sensors = [
+            TemperatureSensor(id: "Tp00", name: "CPU", category: .cpu, temperature: 70, icon: "cpu"),
+            TemperatureSensor(id: "Tg00", name: "GPU", category: .gpu, temperature: 66, icon: "square.stack.3d.up.fill"),
+            TemperatureSensor(id: "TA0P", name: "Ambient", category: .ambient, temperature: 28, icon: "thermometer")
+        ]
+        let staleCritical = CriticalSensorFreshnessPolicy.assess(
+            sensors: sensors,
+            lastSuccessfulReadByID: ["TA0P": now],
+            consecutiveFailuresByID: ["Tp00": 3, "Tg00": 3],
+            now: now,
+            hasControlledFans: true
+        )
+        XCTAssertFalse(staleCritical.hasFreshControlSignal)
+        XCTAssertEqual(staleCritical.staleRequiredCategories, [.cpu, .gpu])
+
+        let recovered = CriticalSensorFreshnessPolicy.assess(
+            sensors: sensors,
+            lastSuccessfulReadByID: ["Tp00": now, "Tg00": now, "TA0P": now],
+            consecutiveFailuresByID: [:],
+            now: now,
+            hasControlledFans: true
+        )
+        XCTAssertTrue(recovered.hasFreshControlSignal)
+    }
+
+    func testCriticalFreshnessAcceptsOneFreshSensorPerRequiredCategory() {
+        let now = Date()
+        let sensors = [
+            TemperatureSensor(id: "Tp00", name: "CPU 0", category: .cpu, temperature: 60, icon: "cpu"),
+            TemperatureSensor(id: "Tp01", name: "CPU 1", category: .cpu, temperature: 62, icon: "cpu"),
+            TemperatureSensor(id: "Tg00", name: "GPU", category: .gpu, temperature: 58, icon: "gpu")
+        ]
+        let assessment = CriticalSensorFreshnessPolicy.assess(
+            sensors: sensors,
+            lastSuccessfulReadByID: ["Tp01": now, "Tg00": now],
+            consecutiveFailuresByID: ["Tp00": 3],
+            now: now,
+            hasControlledFans: true
+        )
+        XCTAssertTrue(assessment.hasFreshControlSignal)
+        XCTAssertTrue(assessment.staleSensorIDs.contains("Tp00"))
+        XCTAssertFalse(assessment.staleRequiredCategories.contains(.cpu))
+    }
+
+    func testSMCFaultSimulatorRequiresExplicitDoubleGateAndDropsCriticalSensors() {
+        XCTAssertNil(SMCFaultSimulator.explicitlyEnabled(
+            arguments: ["VentiladorMacOS"],
+            environment: ["VENTILADOR_SMC_FAULT_SCENARIO": "missing-critical"]
+        ))
+        var simulator = SMCFaultSimulator.explicitlyEnabled(
+            arguments: ["VentiladorMacOS", "--simulate-smc-faults"],
+            environment: ["VENTILADOR_SMC_FAULT_SCENARIO": "missing-critical"]
+        )
+        XCTAssertNotNil(simulator)
+        let transformed = simulator?.transform(
+            sensorIDs: ["cpu", "ambient"],
+            categoriesByID: ["cpu": .cpu, "ambient": .ambient],
+            values: [72, 29]
+        )
+        XCTAssertNil(transformed?[0])
+        XCTAssertEqual(transformed?[1], 29)
+    }
+
+    func testMacModelCalibrationIsPreventiveAndBounded() {
+        let calibration = MacModelThermalCalibrationPolicy.profile(
+            modelIdentifier: "MacBookPro18,3",
+            fanCount: 2,
+            historicalRiskScore: 0.8,
+            ambientOffset: 4
+        )
+        XCTAssertEqual(calibration.family, .macBookPro)
+        XCTAssertGreaterThan(calibration.aggressiveness, 1.08)
+        XCTAssertLessThanOrEqual(calibration.aggressiveness, 1.20)
+        XCTAssertGreaterThan(calibration.coordinationStrength, 0)
+
+        let fan = Fan(id: 0, name: "Left", actualRPM: 2_000, minimumRPM: 2_000, maximumRPM: 6_000, targetRPM: nil, mode: .smart)
+        let adjusted = MacModelThermalCalibrationPolicy.adjustedTargetRPM(
+            3_000,
+            fan: fan,
+            calibration: calibration,
+            controlTemperature: 65
+        )
+        XCTAssertGreaterThan(adjusted, 3_000)
+        XCTAssertLessThanOrEqual(adjusted, 6_000)
+    }
+
+    func testMultiFanCoordinationUsesProtectiveCommonFractionAndHelpsLaggingFan() {
+        let fans = [
+            Fan(id: 0, name: "Left", actualRPM: 2_200, minimumRPM: 2_000, maximumRPM: 6_000, targetRPM: nil, mode: .smart),
+            Fan(id: 1, name: "Right", actualRPM: 4_000, minimumRPM: 2_000, maximumRPM: 6_000, targetRPM: nil, mode: .smart)
+        ]
+        let targets = MultiFanCoordinationPolicy.coordinatedTargets(
+            fans: fans,
+            requestedTargets: [0: 3_200, 1: 4_000],
+            strength: 1
+        )
+        XCTAssertGreaterThan(targets[0] ?? 0, targets[1] ?? 0)
+        XCTAssertGreaterThanOrEqual(targets[1] ?? 0, 4_000)
+        XCTAssertLessThanOrEqual(targets[0] ?? .infinity, 6_000)
+    }
+
+    func testShadowEvaluationDetectsRepeatedForecastError() {
+        let start = Date(timeIntervalSinceReferenceDate: 1_000)
+        var evaluator = ThermalControlEvaluator()
+        for index in 0..<35 {
+            evaluator.record(
+                timestamp: start.addingTimeInterval(Double(index) * 3),
+                temperature: 50,
+                activeTargetRPM: 3_000,
+                shadowTargetRPM: 3_200,
+                predictedTemperature30s: 80
+            )
+        }
+        XCTAssertGreaterThanOrEqual(evaluator.summary.matchedForecastCount, 6)
+        XCTAssertEqual(evaluator.summary.forecastMAECelsius ?? 0, 30, accuracy: 0.001)
+        XCTAssertTrue(evaluator.summary.recommendsConservativeFallback)
+    }
+
+    func testShadowEvaluationDetectsTargetHunting() {
+        let start = Date(timeIntervalSinceReferenceDate: 2_000)
+        var evaluator = ThermalControlEvaluator()
+        for index in 0..<30 {
+            evaluator.record(
+                timestamp: start.addingTimeInterval(Double(index) * 3),
+                temperature: 60,
+                activeTargetRPM: index.isMultiple(of: 2) ? 2_500 : 4_500,
+                shadowTargetRPM: 3_200,
+                predictedTemperature30s: nil
+            )
+        }
+        XCTAssertGreaterThan(evaluator.summary.targetOscillationRate, 0.9)
+        XCTAssertTrue(evaluator.summary.recommendsConservativeFallback)
+    }
+
+    func testShadowPolicyRespondsToCredibleRiseAndStaysWithinFanLimits() {
+        let fan = Fan(id: 0, name: "Fan", actualRPM: 2_000, minimumRPM: 2_000, maximumRPM: 6_000, targetRPM: nil, mode: .smart)
+        let calibration = MacModelThermalCalibrationPolicy.profile(
+            modelIdentifier: "Macmini10,1",
+            fanCount: 1,
+            historicalRiskScore: 0,
+            ambientOffset: 0
+        )
+        let stable = ShadowControlPolicy.targetRPM(
+            temperature: 65,
+            slopePerMinute: 0,
+            forecastConfidence: 0.9,
+            isHeavyWorkload: false,
+            fan: fan,
+            calibration: calibration
+        )
+        let rising = ShadowControlPolicy.targetRPM(
+            temperature: 65,
+            slopePerMinute: 5,
+            forecastConfidence: 0.9,
+            isHeavyWorkload: true,
+            fan: fan,
+            calibration: calibration
+        )
+        XCTAssertGreaterThan(rising, stable)
+        XCTAssertGreaterThanOrEqual(stable, fan.minimumRPM)
+        XCTAssertLessThanOrEqual(rising, fan.maximumRPM)
+    }
+
+    func testResourceAwareClassifierUsesRealMemoryAndGPUEvidence() {
+        let localAI = AutonomousWorkloadClassifier.classify(
+            activeBundleIDs: ["com.example.worker"],
+            appNames: ["com.example.worker": "Worker"],
+            totalGameOrHeavyCPU: 100,
+            maxProcessRSSMB: 4_500,
+            gpuTemperature: 52,
+            cpuTemperature: 62,
+            thermalSlope: 0.01
+        )
+        XCTAssertEqual(localAI.category, .localAI)
+
+        let metal = AutonomousWorkloadClassifier.classify(
+            activeBundleIDs: ["com.example.renderer"],
+            appNames: ["com.example.renderer": "Renderer"],
+            totalGameOrHeavyCPU: 80,
+            maxProcessRSSMB: 900,
+            gpuTemperature: 70,
+            cpuTemperature: 65,
+            thermalSlope: 0.02,
+            gpuWorkloadEvidence: true
+        )
+        XCTAssertEqual(metal.category, .heavyCompute)
+        XCTAssertTrue(metal.isHeuristicallyBoosted)
+    }
+
+    func testHiddenPreviewPerformanceBudgetRejectsRegression() {
+        XCTAssertTrue(RuntimePerformanceRegressionPolicy.passesHiddenPreviewBudget(
+            [0, 0.1, 0, 0.2, 0, 0.1]
+        ))
+        XCTAssertFalse(RuntimePerformanceRegressionPolicy.passesHiddenPreviewBudget(
+            [0, 0, 4.0, 0, 0, 0]
+        ))
+        XCTAssertFalse(RuntimePerformanceRegressionPolicy.passesHiddenPreviewBudget([0, 0]))
+    }
+
+
+
+
+
+
+
+
+
+
+    func testTargetRPMStabilizerEnforcesDeadbandAndDwellTime() {
+        var stabilizer = TargetRPMStabilizer(deadbandRPM: 120, minimumDwellTime: 25)
+        let t0 = Date(timeIntervalSinceReferenceDate: 10_000)
+
+        // Initial target
+        let initial = stabilizer.update(rawTarget: 3_000, now: t0)
+        XCTAssertEqual(initial, 3_000)
+
+        // Minor change within deadband (3_080 is only +80 RPM -> within 120 RPM deadband)
+        let deadbandIgnored = stabilizer.update(rawTarget: 3_080, now: t0.addingTimeInterval(2))
+        XCTAssertEqual(deadbandIgnored, 3_000)
+
+        // Significant step up (+500 RPM) takes effect immediately and sets dwell plateau
+        let steppedUp = stabilizer.update(rawTarget: 3_500, now: t0.addingTimeInterval(4))
+        XCTAssertEqual(steppedUp, 3_500)
+
+        // Step down attempted at 10s (only 6s into 25s dwell window): must HOLD plateau
+        let heldPlateau = stabilizer.update(rawTarget: 2_800, now: t0.addingTimeInterval(10))
+        XCTAssertEqual(heldPlateau, 3_500)
+
+        // Step down attempted at 20s (16s into 25s dwell window): must still HOLD plateau
+        let stillHeld = stabilizer.update(rawTarget: 2_800, now: t0.addingTimeInterval(20))
+        XCTAssertEqual(stillHeld, 3_500)
+
+        // Step down attempted at 30s (26s into dwell window -> expired): allowed to step down
+        let released = stabilizer.update(rawTarget: 2_800, now: t0.addingTimeInterval(30))
+        XCTAssertEqual(released, 2_800)
+
+        // Emergency override ignores dwell time and applies immediately
+        let emergency = stabilizer.update(rawTarget: 5_500, emergencyOverride: true, now: t0.addingTimeInterval(31))
+        XCTAssertEqual(emergency, 5_500)
+    }
+
+    func testThermalInertiaFilterDampensTransientSpikes() {
+        var filter = ThermalInertiaFilter(initialTemperature: 55.0)
+
+        // A single 1-second spike to 85°C should be dampened by heatsink thermal mass (alpha = 0.25)
+        let dampened = filter.update(rawTemperature: 85.0)
+        // 0.25 * 85 + 0.75 * 55 = 21.25 + 41.25 = 62.5
+        XCTAssertEqual(dampened, 62.5, accuracy: 0.01)
+
+        // Emergency temperature >= 90°C passes through immediately (alpha = 1.0)
+        let emergency = filter.update(rawTemperature: 92.0)
+        XCTAssertEqual(emergency, 92.0, accuracy: 0.01)
+    }
+
+
+    @MainActor
+    func testWindowDragViewConfiguresWindowAndAllowsDragging() {
+        let dragView = WindowDragView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
+        XCTAssertTrue(dragView.mouseDownCanMoveWindow)
+        XCTAssertTrue(dragView.acceptsFirstMouse(for: nil))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 40),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        XCTAssertFalse(window.isMovableByWindowBackground)
+
+        window.contentView?.addSubview(dragView)
+        dragView.viewDidMoveToWindow()
+        XCTAssertTrue(window.isMovableByWindowBackground)
+    }
+
+    @MainActor
+    func testAppDelegateOpenDashboardInvokesHandler() {
+        var handlerCalled = false
+        let originalHandler = AppDelegate.openDashboardHandler
+        defer { AppDelegate.openDashboardHandler = originalHandler }
+
+        AppDelegate.openDashboardHandler = {
+            handlerCalled = true
+        }
+
+        AppDelegate.openDashboard()
+        XCTAssertTrue(handlerCalled)
+
+        // Test with nil handler does not crash
+        AppDelegate.openDashboardHandler = nil
+        AppDelegate.openDashboard()
+    }
+
+    func testMenuCommandsAndModesLocalization() {
+        LanguageManager.shared.selectedLanguage = .es
+        XCTAssertEqual("Ventilador".localized, "Ventilador")
+        XCTAssertEqual("Abrir panel de control".localized, "Abrir panel de control")
+        XCTAssertEqual("Panel de control".localized, "Panel de control")
+        XCTAssertEqual("Modo Auto".localized, "Modo Auto")
+        XCTAssertEqual("Modo Inteligente".localized, "Modo Inteligente")
+        XCTAssertEqual("Modo Manual (50 %)".localized, "Modo Manual (50 %)")
+        XCTAssertEqual("Modo Manual (Máximo)".localized, "Modo Manual (Máximo)")
+
+        LanguageManager.shared.selectedLanguage = .en
+        XCTAssertEqual("Ventilador".localized, "Fan")
+        XCTAssertEqual("Abrir panel de control".localized, "Open Control Deck")
+        XCTAssertEqual("Panel de control".localized, "Control Deck")
+        XCTAssertEqual("Modo Auto".localized, "Auto Mode")
+        XCTAssertEqual("Modo Inteligente".localized, "Smart Mode")
+        XCTAssertEqual("Modo Manual (50 %)".localized, "Manual Mode (50%)")
+        XCTAssertEqual("Modo Manual (Máximo)".localized, "Manual Mode (Maximum)")
+
+        LanguageManager.shared.selectedLanguage = .fr
+        XCTAssertEqual("Ventilador".localized, "Ventilateur")
+
+        LanguageManager.shared.selectedLanguage = .de
+        XCTAssertEqual("Ventilador".localized, "Lüfter")
+
+        LanguageManager.shared.selectedLanguage = .ja
+        XCTAssertEqual("Ventilador".localized, "ファン")
+
+        LanguageManager.shared.selectedLanguage = .zh
+        XCTAssertEqual("Ventilador".localized, "风扇")
+
+        LanguageManager.shared.selectedLanguage = .it
+        XCTAssertEqual("Ventilador".localized, "Ventola")
+
+        LanguageManager.shared.selectedLanguage = .auto
+    }
+
+    @MainActor
+    func testHapticFeedbackPerformsCleanly() {
+        HapticFeedback.performAlignment()
+        HapticFeedback.performLevelChange()
+    }
+
+    func testCSVFieldSplittingHandlesQuotesAndCommas() {
+        let plain = "2026-10-09T00:00:00.000Z,45.50,50.00"
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(plain), ["2026-10-09T00:00:00.000Z", "45.50", "50.00"])
+
+        let quotedWithComma = "\"2026-10-09T00:00:00.000Z\",\"45.50\",\"col1,col2\""
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(quotedWithComma), ["2026-10-09T00:00:00.000Z", "45.50", "col1,col2"])
+
+        let escapedQuote = "\"col with \"\"nested\"\" quote\",val2"
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(escapedQuote), ["col with \"nested\" quote", "val2"])
+    }
+
+    @MainActor
+    func testAdaptiveLearningEngineExportIncludesMacModel() {
+        let engine = AdaptiveLearningEngine()
+        let json = engine.exportAsJSON()
+        XCTAssertNotNil(json)
+        if let json {
+            XCTAssertTrue(json.contains("macModel"))
+            XCTAssertTrue(json.contains("appVersion"))
+        }
+    }
+
+    func testAppLanguagePromptLanguageNames() {
+        XCTAssertEqual(AppLanguage.en.promptLanguageName, "English")
+        XCTAssertEqual(AppLanguage.es.promptLanguageName, "Spanish")
+        XCTAssertEqual(AppLanguage.zh.promptLanguageName, "Simplified Chinese")
+        XCTAssertEqual(AppLanguage.fr.promptLanguageName, "French")
+        XCTAssertEqual(AppLanguage.de.promptLanguageName, "German")
+        XCTAssertEqual(AppLanguage.pt.promptLanguageName, "Portuguese")
+        XCTAssertEqual(AppLanguage.it.promptLanguageName, "Italian")
+        XCTAssertEqual(AppLanguage.ja.promptLanguageName, "Japanese")
+        XCTAssertFalse(AppLanguage.auto.promptLanguageName.isEmpty)
+    }
+
+    @MainActor
+    func testAmbientBaselineCalibratorLowerBoundClamping() {
+        let calibrator = AmbientBaselineCalibrator()
+        for _ in 0..<30 {
+            calibrator.update(currentTemp: 10.0, isHeavyAppActive: false, isAnyFanAboveMinimum: false)
+        }
+        XCTAssertGreaterThanOrEqual(calibrator.calibratedIdleTemp, 10.0)
+    }
+
+    func testLinearForecastSecondsToThresholdRecentCutoffAndCap() {
+        let now = Date()
+        var history: [(date: Date, temperature: Double)] = []
+        for i in 0..<20 {
+            let date = now.addingTimeInterval(Double(i - 20) * 2)
+            let temp = 40.0 + Double(i) * 1.0
+            history.append((date: date, temperature: temp))
+        }
+
+        let seconds = LinearRegressionForecaster.secondsToThreshold(
+            history: history,
+            threshold: 70.0,
+            now: now
+        )
+        XCTAssertNotNil(seconds)
+        if let seconds {
+            XCTAssertGreaterThan(seconds, 0)
+            XCTAssertLessThanOrEqual(seconds, 7200)
+        }
+
+        XCTAssertNil(LinearRegressionForecaster.secondsToThreshold(history: history, threshold: .nan, now: now))
+        XCTAssertNil(LinearRegressionForecaster.secondsToThreshold(history: history, threshold: .infinity, now: now))
+
+        let zeroSeconds = LinearRegressionForecaster.secondsToThreshold(
+            history: history,
+            threshold: 50.0,
+            now: now
+        )
+        XCTAssertEqual(zeroSeconds, 0)
+    }
+
+    @MainActor
+    func testThermalAlertServiceRejectsNonFiniteInputs() {
+        let alert = ThermalAlertService(previewMode: true)
+        alert.evaluate(composite: .nan, maximum: .nan, decision: nil)
+        alert.evaluate(composite: .infinity, maximum: .infinity, decision: nil)
+        alert.evaluate(composite: -.infinity, maximum: 50.0, decision: "Normal")
+        XCTAssertEqual(alert.threshold, 85)
+    }
+
+
+
+    @MainActor
+    func testAmbientBaselineCalibratorResetBaselineClearsAllState() {
+        let calibrator = AmbientBaselineCalibrator()
+        for _ in 0..<30 {
+            calibrator.update(currentTemp: 48.0, isHeavyAppActive: false, isAnyFanAboveMinimum: false)
+        }
+        XCTAssertGreaterThan(calibrator.calibratedIdleTemp, 40.0)
+        calibrator.resetBaseline()
+        XCTAssertEqual(calibrator.calibratedIdleTemp, 38.0)
+        XCTAssertEqual(calibrator.ambientOffset, 0.0)
+        XCTAssertFalse(calibrator.isHotEnvironment)
+    }
+
+
+    func testLinearForecastSecondsToThresholdRejectsSubTwentyDegrees() {
+        let now = Date()
+        var history: [(date: Date, temperature: Double)] = []
+        for i in 0..<20 {
+            let date = now.addingTimeInterval(Double(i - 20) * 2)
+            let temp = 40.0 + Double(i) * 1.0
+            history.append((date: date, temperature: temp))
+        }
+        XCTAssertNil(LinearRegressionForecaster.secondsToThreshold(history: history, threshold: 10.0, now: now))
+        XCTAssertNil(LinearRegressionForecaster.secondsToThreshold(history: history, threshold: -5.0, now: now))
+        XCTAssertNotNil(LinearRegressionForecaster.secondsToThreshold(history: history, threshold: 65.0, now: now))
+    }
+
+    func testLinearRegressionForecasterFitVectorizedSemantics() {
+        let perfectPoints: [(Double, Double)] = [(0, 10), (1, 12), (2, 14), (3, 16)]
+        let perfectFit = LinearRegressionForecaster.fit(perfectPoints)
+        XCTAssertEqual(perfectFit.m, 2.0, accuracy: 1e-6)
+        XCTAssertEqual(perfectFit.b, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(perfectFit.r2, 1.0, accuracy: 1e-6)
+
+        let flatPoints: [(Double, Double)] = [(0, 50), (1, 50), (2, 50)]
+        let flatFit = LinearRegressionForecaster.fit(flatPoints)
+        XCTAssertEqual(flatFit.m, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(flatFit.b, 50.0, accuracy: 1e-6)
+        XCTAssertEqual(flatFit.r2, 0.0, accuracy: 1e-6)
+
+        let fewPoints: [(Double, Double)] = [(0, 45), (1, 55)]
+        let fewFit = LinearRegressionForecaster.fit(fewPoints)
+        XCTAssertEqual(fewFit.m, 0.0)
+        XCTAssertEqual(fewFit.b, 55.0)
+        XCTAssertEqual(fewFit.r2, 0.0)
+
+        let nanPoints: [(Double, Double)] = [
+            (0, 10),
+            (Double.nan, 20),
+            (1, 12),
+            (2, Double.infinity),
+            (2, 14)
+        ]
+        let nanFit = LinearRegressionForecaster.fit(nanPoints)
+        XCTAssertEqual(nanFit.m, 2.0, accuracy: 1e-6)
+        XCTAssertEqual(nanFit.b, 10.0, accuracy: 1e-6)
+        XCTAssertEqual(nanFit.r2, 1.0, accuracy: 1e-6)
+    }
+
+    func testSplitCSVFieldsZeroAllocationHandlesComplexCSV() {
+        let empty = ""
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(empty), [""])
+
+        let trailingComma = "a,b,"
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(trailingComma), ["a", "b", ""])
+
+        let complexQuotes = "\"a\",\"b,c\",\"d\"\"e\"\"f\""
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(complexQuotes), ["a", "b,c", "d\"e\"f"])
+
+        // Attack edge cases: CRLF line endings
+        let crlfLine = "alpha,beta\r"
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(crlfLine), ["alpha", "beta"])
+
+        // Attack edge cases: Quote inside unquoted field
+        let quoteInside = "hello\"world,123"
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(quoteInside), ["hello\"world", "123"])
+
+        // Attack edge cases: Empty quoted fields at start and end
+        let emptyQuoted = "\"\",middle,\"\""
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(emptyQuoted), ["", "middle", ""])
+
+        // Standard unquoted row
+        let standardRow = "2026-10-09T12:00:00Z,45.2,50.1,auto"
+        XCTAssertEqual(PersistentThermalHistory.splitCSVFields(standardRow), ["2026-10-09T12:00:00Z", "45.2", "50.1", "auto"])
+    }
+
+    func testLinearRegressionForecasterFitZeroAndSmallPointCounts() {
+        let emptyFit = LinearRegressionForecaster.fit([])
+        XCTAssertEqual(emptyFit.m, 0.0)
+        XCTAssertEqual(emptyFit.b, 40.0)
+        XCTAssertEqual(emptyFit.r2, 0.0)
+
+        let singleFit = LinearRegressionForecaster.fit([(10.0, 52.0)])
+        XCTAssertEqual(singleFit.m, 0.0)
+        XCTAssertEqual(singleFit.b, 52.0)
+        XCTAssertEqual(singleFit.r2, 0.0)
+
+        let twoPointFit = LinearRegressionForecaster.fit([(0.0, 30.0), (1.0, 60.0)])
+        XCTAssertEqual(twoPointFit.m, 0.0)
+        XCTAssertEqual(twoPointFit.b, 60.0)
+        XCTAssertEqual(twoPointFit.r2, 0.0)
+    }
+
+    @MainActor
+    func testRemovedMenuBarIconChoicesCannotSurviveThePreviousMigration() throws {
+        let suiteName = "MenuBarIconMigrationTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(false, forKey: "showMenuBarTemp")
+        defaults.set(true, forKey: "showMenuBarFanSpeed")
+        defaults.set(false, forKey: "showMenuBarIcon")
+        for previousStyle in ["brandTurbine", "system", "appIcon", "unknown"] {
+            defaults.set(previousStyle, forKey: "menuBarIconStyle")
+            defaults.set(1, forKey: "menuBarOfficialIconMigrationVersion")
+
+            MenuBarIconPreferences.removeLegacyStyleSelection(in: defaults)
+
+            XCTAssertNil(defaults.object(forKey: "menuBarIconStyle"))
+            XCTAssertNil(defaults.object(forKey: "menuBarOfficialIconMigrationVersion"))
+            XCTAssertFalse(defaults.bool(forKey: "showMenuBarTemp"))
+            XCTAssertTrue(defaults.bool(forKey: "showMenuBarFanSpeed"))
+            XCTAssertFalse(defaults.bool(forKey: "showMenuBarIcon"))
+        }
+    }
+
+    @MainActor
+    func testMenuBarGlyphPreservesTheOfficialHalftoneAtBothScales() throws {
+        let template = try XCTUnwrap(MenuBarTemplateImageProvider.templateImage)
+        XCTAssertTrue(template.isTemplate, "The official fan must adapt to the system's menu bar appearance")
+        XCTAssertEqual(template.size.width, 16.0, accuracy: 0.01)
+        XCTAssertEqual(template.size.height, 16.0, accuracy: 0.01)
+        let bitmaps = template.representations.compactMap { $0 as? NSBitmapImageRep }
+        XCTAssertEqual(Set(bitmaps.map(\.pixelsWide)), [16, 32])
+        var coverage: [Double] = []
+        for bitmap in bitmaps {
+            let side = bitmap.pixelsWide
+            XCTAssertEqual(bitmap.pixelsHigh, side)
+            let reference = try officialHalftoneReference(pixelSide: side)
+            var totalAlpha = 0.0
+            var totalError = 0.0
+            var maximumError = 0.0
+            for y in 0..<side {
+                for x in 0..<side {
+                    let actualAlpha = try XCTUnwrap(bitmap.colorAt(x: x, y: y)).alphaComponent
+                    let referenceAlpha = try XCTUnwrap(reference.colorAt(x: x, y: y)).alphaComponent
+                    let error = abs(actualAlpha - referenceAlpha)
+                    totalAlpha += actualAlpha
+                    totalError += error
+                    maximumError = max(maximumError, error)
+                }
+            }
+            let meanAlpha = totalAlpha / Double(side * side)
+            coverage.append(meanAlpha)
+            XCTAssertGreaterThan(meanAlpha, 0.08)
+            XCTAssertLessThan(meanAlpha, 0.25, "The official fade must not become a filled silhouette")
+            XCTAssertLessThanOrEqual(totalError / Double(side * side), 0.02,
+                                     "Preserve the original dots and fade instead of filling or boosting their opacity")
+            XCTAssertLessThanOrEqual(maximumError, 0.08,
+                                     "A local change to the official gradient must not hide inside the global average")
+            for (x, y) in [(0, 0), (side - 1, 0), (0, side - 1), (side - 1, side - 1)] {
+                XCTAssertLessThan(try XCTUnwrap(bitmap.colorAt(x: x, y: y)).alphaComponent, 0.02)
+            }
+            if let directory = ProcessInfo.processInfo.environment["VENTILADOR_ICON_QA_DIRECTORY"] {
+                let output = URL(fileURLWithPath: directory, isDirectory: true)
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                    .write(to: output.appendingPathComponent("menu-fan-\(side).png"))
+            }
+        }
+        if coverage.count == 2 {
+            XCTAssertEqual(coverage[0], coverage[1], accuracy: 0.08,
+                           "Retina must preserve the fan's size and weight instead of drawing into one quarter of the bitmap")
+        }
+    }
+
+    @MainActor
+    func testApplicationIconImageProviderLoadsAppIcon() {
+        let appIcon = ApplicationIconImageProvider.image
+        XCTAssertNotNil(appIcon, "ApplicationIconImageProvider must successfully load app icon or fallback")
+    }
+
+    @MainActor
+    private func officialHalftoneReference(pixelSide: Int) throws -> NSBitmapImageRep {
+        // Independent reference from the checked-in logo, without using any
+        // production image provider or its crop/processing implementation.
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let source = try XCTUnwrap(NSImage(contentsOf: root.appendingPathComponent("Ventilador.icon/Assets/fan_halftone.png")))
+        let original = try XCTUnwrap(source.cgImage(forProposedRect: nil, context: nil, hints: nil))
+        XCTAssertEqual(original.width, 949)
+        XCTAssertEqual(original.height, 949)
+        // Bounds of the original artwork's nontransparent pixels.
+        let cropped = try XCTUnwrap(original.cropping(to: CGRect(x: 63, y: 66, width: 803, height: 772)))
+        let artwork = NSImage(cgImage: cropped, size: NSSize(width: 803, height: 772))
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: pixelSide, pixelsHigh: pixelSide,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true,
+            isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ))
+        bitmap.size = NSSize(width: 16, height: 16)
+        let context = try XCTUnwrap(NSGraphicsContext(bitmapImageRep: bitmap))
+        NSGraphicsContext.saveGraphicsState()
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        NSGraphicsContext.current = context
+        context.imageInterpolation = .high
+        let height = 16.0 * 772.0 / 803.0
+        artwork.draw(in: NSRect(x: 0, y: (16 - height) / 2, width: 16, height: height),
+                     from: .zero, operation: .sourceOver, fraction: 1)
+        return bitmap
+    }
+
 }

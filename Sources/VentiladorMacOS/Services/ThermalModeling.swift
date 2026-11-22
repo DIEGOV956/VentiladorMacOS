@@ -3,22 +3,23 @@
 
 import Foundation
 import Combine
+import Accelerate
 
 // MARK: - Thermal Headroom
 
 struct ThermalHeadroom {
-    // Apple Silicon M-series: CPU/GPU throttling starts ~95–98 °C
-    static let chipThrottleTemp: Double = 96.0
+    // Conservative app reference, not a published universal chip throttle limit.
+    static let protectionReferenceTemperature: Double = 96.0
     static let warningTemp:      Double = 82.0
     static let stressTemp:       Double = 75.0
 
-    /// Fraction of available headroom (1.0 = completely cool, 0.0 = at throttle)
+    /// Estimated margin to the app's protection reference; not a hardware diagnosis.
     static func fraction(for temp: Double) -> Double {
         // Missing or corrupt sensor data must never be interpreted as a cool
         // system by safety-related callers.
         guard temp.isFinite else { return 0 }
-        let usableRange = chipThrottleTemp - 40.0   // Usable range: 40–96 °C
-        return max(0, min(1, (chipThrottleTemp - temp) / usableRange))
+        let usableRange = protectionReferenceTemperature - 40.0
+        return max(0, min(1, (protectionReferenceTemperature - temp) / usableRange))
     }
 
     /// Cooling urgency (0.0 = none, 1.0 = maximum urgency)
@@ -56,7 +57,7 @@ struct ThermalHeadroom {
         switch temp {
         case 85..<90:  return "Temperatura alta (\(Int(temp))°C) — throttling posible pronto"
         case 90..<94:  return "⚠️ Temperatura muy alta (\(Int(temp))°C) — considera cerrar apps"
-        case 94...:    return "🔴 Throttling activo (\(Int(temp))°C) — rendimiento reducido"
+        case 94...:    return "Temperatura crítica según el umbral de la app (\(Int(temp))°C) — comprueba el estado térmico de macOS"
         default:       return nil
         }
     }
@@ -76,7 +77,7 @@ struct ThermalBudgetManager {
     /// Computes the optimal thermal budget based on battery level.
     static func calculate(
         batteryLevel: Double,         // 0.0 .. 1.0
-        isCharging: Bool,
+        isOnExternalPower: Bool,
         currentTemp: Double
     ) -> ThermalBudget {
         let safeBatteryLevel = batteryLevel.isFinite
@@ -94,13 +95,13 @@ struct ThermalBudgetManager {
             )
         }
 
-        // Rule 2: charging -> no restrictions (AC power)
-        if isCharging {
+        // External power is independent of whether the battery is charging.
+        if isOnExternalPower {
             return ThermalBudget(
                 comfortTempOffset: 0.0,
                 maxRPMFraction:    1.00,
                 preRampFraction:   1.00,
-                description:       "Cargando — presupuesto completo",
+                description:       "Alimentación externa — presupuesto completo",
                 icon:              "bolt.fill"
             )
         }
@@ -187,8 +188,13 @@ final class AmbientBaselineCalibrator: ObservableObject {
         calibratedIdleTemp = current
 
         if current < historicalBaseline {
-            historicalBaseline = current
-            print("[Ambient] 📉 Nueva línea base histórica: \(String(format: "%.1f°C", current))")
+            let clamped = max(current, 20.0)
+            if clamped < historicalBaseline {
+                historicalBaseline = clamped
+                AppLogger.monitor.info(
+                    "Ambient historical baseline lowered to \(clamped, format: .fixed(precision: 1)) °C"
+                )
+            }
         } else if current > historicalBaseline {
             let drift = (current - historicalBaseline) * 0.00005
             let newBaseline = min(historicalBaseline + drift, 44.0)
@@ -201,7 +207,9 @@ final class AmbientBaselineCalibrator: ObservableObject {
         isHotEnvironment = ambientOffset > 5.0
 
         if isHotEnvironment && !wasHotEnvironment {
-            print("[Ambient] 🌡️ Ambiente cálido: +\(String(format: "%.1f°C", ambientOffset)) sobre línea base (\(String(format: "%.1f°C", historicalBaseline)))")
+            AppLogger.monitor.notice(
+                "Warm ambient detected: +\(self.ambientOffset, format: .fixed(precision: 1)) °C over baseline \(self.historicalBaseline, format: .fixed(precision: 1)) °C"
+            )
         }
     }
 
@@ -216,7 +224,8 @@ final class AmbientBaselineCalibrator: ObservableObject {
     func resetBaseline() {
         historicalBaseline = 38.0
         idleSamples = []
-        ambientOffset = 0
+        ambientOffset = 0.0
+        calibratedIdleTemp = 38.0
         isHotEnvironment = false
     }
 }
@@ -228,21 +237,46 @@ struct LinearRegressionForecaster {
     static func fit(
         _ points: [(t: Double, temp: Double)]
     ) -> (m: Double, b: Double, r2: Double) {
-        let validPoints = points.filter { $0.t.isFinite && $0.temp.isFinite }
-        let n = Double(validPoints.count)
-        guard n >= 3 else { return (0, validPoints.last?.temp ?? 40, 0) }
+        guard points.count >= 3 else {
+            let lastValid = points.last(where: { $0.t.isFinite && $0.temp.isFinite })?.temp
+            return (0, lastValid ?? 40, 0)
+        }
 
-        let xMean = validPoints.reduce(0) { $0 + $1.t } / n
-        let yMean = validPoints.reduce(0) { $0 + $1.temp } / n
+        var tValues = [Double]()
+        tValues.reserveCapacity(points.count)
+        var yValues = [Double]()
+        yValues.reserveCapacity(points.count)
+        var lastTemp: Double = 40
+
+        for point in points {
+            if point.t.isFinite && point.temp.isFinite {
+                tValues.append(point.t)
+                yValues.append(point.temp)
+                lastTemp = point.temp
+            }
+        }
+        let count = tValues.count
+        guard count >= 3 else { return (0, count > 0 ? lastTemp : 40, 0) }
+
+        let n = vDSP_Length(count)
+        var xMean = 0.0
+        var yMean = 0.0
+        vDSP_meanvD(tValues, 1, &xMean, n)
+        vDSP_meanvD(yValues, 1, &yMean, n)
         guard xMean.isFinite, yMean.isFinite else { return (0, 40, 0) }
+
+        var xDiff = [Double](repeating: 0, count: count)
+        var yDiff = [Double](repeating: 0, count: count)
+        var xMeanVar = xMean
+        var yMeanVar = yMean
+        vDSP_vsubD(&xMeanVar, 0, tValues, 1, &xDiff, 1, n)
+        vDSP_vsubD(&yMeanVar, 0, yValues, 1, &yDiff, 1, n)
 
         var xVariance = 0.0
         var covariance = 0.0
-        for point in validPoints {
-            let xDifference = point.t - xMean
-            xVariance += xDifference * xDifference
-            covariance += xDifference * (point.temp - yMean)
-        }
+        vDSP_svesqD(xDiff, 1, &xVariance, n)
+        vDSP_dotprD(xDiff, 1, yDiff, 1, &covariance, n)
+
         guard xVariance.isFinite,
               covariance.isFinite,
               xVariance > 0.001 else { return (0, yMean, 0) }
@@ -252,37 +286,83 @@ struct LinearRegressionForecaster {
         guard m.isFinite, b.isFinite else { return (0, yMean, 0) }
 
         var ssTot = 0.0
+        vDSP_svesqD(yDiff, 1, &ssTot, n)
+
+        // Reuse xDiff buffer for yHat (m * t + b)
+        var mVar = m
+        var bVar = b
+        vDSP_vsmsaD(tValues, 1, &mVar, &bVar, &xDiff, 1, n)
+
+        // Reuse yDiff buffer for residuals (y - yHat)
+        vDSP_vsubD(xDiff, 1, yValues, 1, &yDiff, 1, n)
+
         var ssRes = 0.0
-        for point in validPoints {
-            let diffTot = point.temp - yMean
-            ssTot += diffTot * diffTot
-            let diffRes = point.temp - (m * point.t + b)
-            ssRes += diffRes * diffRes
-        }
+        vDSP_svesqD(yDiff, 1, &ssRes, n)
+
         let rawR2 = ssTot > 0 ? 1 - ssRes / ssTot : 0
         let r2 = rawR2.isFinite ? min(max(rawR2, 0), 1) : 0
 
         return (m, b, r2)
     }
 
-    /// Predicts temperature secondsAhead from now.
-    static func predict(
-        history: [(date: Date, temperature: Double)],
-        secondsAhead: Double,
-        minR2: Double = 0.60
-    ) -> (predictedTemp: Double, slopePerSecond: Double, r2: Double)? {
-        guard secondsAhead.isFinite,
-              secondsAhead >= 0,
-              minR2.isFinite,
-              (0...1).contains(minR2) else { return nil }
+    /// Immutable fit shared by all horizons and thresholds of one update.
+    struct PreparedForecast {
+        let slopePerSecond: Double
+        let r2: Double
+        let latestTemperature: Double
+        let sampleAge: TimeInterval
 
-        let now = Date()
+        func predict(
+            secondsAhead: Double,
+            minR2: Double = 0.60
+        ) -> (predictedTemp: Double, slopePerSecond: Double, r2: Double)? {
+            guard secondsAhead.isFinite,
+                  secondsAhead >= 0,
+                  minR2.isFinite,
+                  (0...1).contains(minR2),
+                  slopePerSecond.isFinite,
+                  r2 >= minR2 else { return nil }
+
+            // Anchor to the latest real sample, including its elapsed age.
+            let predicted = latestTemperature + slopePerSecond * (sampleAge + secondsAhead)
+            guard predicted.isFinite else { return nil }
+            return (min(max(predicted, 5), 115), slopePerSecond, r2)
+        }
+
+        func secondsToThreshold(_ threshold: Double) -> Double? {
+            guard threshold.isFinite, threshold >= 20.0,
+                  let current = predict(secondsAhead: 0),
+                  current.slopePerSecond > 0.02 else { return nil }
+            guard threshold > current.predictedTemp else { return 0 }
+
+            let seconds = (threshold - current.predictedTemp) / current.slopePerSecond
+            guard seconds.isFinite, seconds >= 0, seconds <= 7200 else { return nil }
+            return seconds
+        }
+
+        func trend() -> TrendStatus {
+            guard let current = predict(secondsAhead: 0, minR2: 0.50) else { return .stable }
+            let slopePerMin = current.slopePerSecond * 60
+            switch slopePerMin {
+            case ...(-1.0):       return .cooling
+            case (-1.0)..<(0.5):  return .stable
+            case (0.5)..<(2.5):   return .rising
+            default:              return .rapidRising
+            }
+        }
+    }
+
+    static func prepare(
+        history: [(date: Date, temperature: Double)],
+        now: Date = Date()
+    ) -> PreparedForecast? {
         let cutoff = now.addingTimeInterval(-90)
+        let latestAllowedDate = now.addingTimeInterval(1)
         let recent = history
             .filter {
                 $0.temperature.isFinite &&
                     $0.date > cutoff &&
-                    $0.date <= now.addingTimeInterval(1)
+                    $0.date <= latestAllowedDate
             }
             .sorted { $0.date < $1.date }
         guard recent.count >= 4,
@@ -296,31 +376,38 @@ struct LinearRegressionForecaster {
         ) }
 
         let (m, _, r2) = fit(points)
-        guard m.isFinite, r2 >= minR2 else { return nil }
+        guard m.isFinite else { return nil }
 
-        // Anchor the forecast to the latest real sample. A regression-only
-        // intercept can lag behind a fast game/CrossOver temperature spike.
-        let predicted = last.temperature + m * secondsAhead
-        guard predicted.isFinite else { return nil }
+        let sampleAge = max(now.timeIntervalSince(last.date), 0)
+        return PreparedForecast(
+            slopePerSecond: m,
+            r2: r2,
+            latestTemperature: last.temperature,
+            sampleAge: sampleAge
+        )
+    }
 
-        return (min(max(predicted, 5), 115), m, r2)
+    /// Predicts temperature secondsAhead from now.
+    static func predict(
+        history: [(date: Date, temperature: Double)],
+        secondsAhead: Double,
+        minR2: Double = 0.60,
+        now: Date = Date()
+    ) -> (predictedTemp: Double, slopePerSecond: Double, r2: Double)? {
+        guard secondsAhead.isFinite,
+              secondsAhead >= 0,
+              minR2.isFinite,
+              (0...1).contains(minR2) else { return nil }
+        return prepare(history: history, now: now)?.predict(secondsAhead: secondsAhead, minR2: minR2)
     }
 
     static func secondsToThreshold(
         history: [(date: Date, temperature: Double)],
-        threshold: Double
+        threshold: Double,
+        now: Date = Date()
     ) -> Double? {
-        guard threshold.isFinite else { return nil }
-        guard let r = predict(history: history, secondsAhead: 0, minR2: 0.60),
-              r.slopePerSecond > 0.02 else { return nil }
-
-        let validHistory = history.filter { $0.temperature.isFinite }
-        guard let latest = validHistory.max(by: { $0.date < $1.date }) else { return nil }
-        let current = latest.temperature
-        guard threshold > current else { return 0 }
-
-        let seconds = (threshold - current) / r.slopePerSecond
-        return seconds.isFinite ? seconds : nil
+        guard threshold.isFinite, threshold >= 20.0 else { return nil }
+        return prepare(history: history, now: now)?.secondsToThreshold(threshold)
     }
 
     enum TrendStatus: String {
@@ -331,18 +418,65 @@ struct LinearRegressionForecaster {
     }
 
     static func trend(
-        history: [(date: Date, temperature: Double)]
+        history: [(date: Date, temperature: Double)],
+        now: Date = Date()
     ) -> TrendStatus {
-        guard let r = predict(history: history, secondsAhead: 0, minR2: 0.50) else {
-            return .stable
+        prepare(history: history, now: now)?.trend() ?? .stable
+    }
+}
+
+// MARK: - Short-horizon control intelligence
+
+struct ThermalTrajectoryAssessment: Equatable, Sendable {
+    let predictedTemperature30s: Double?
+    let slopePerMinute: Double
+    let confidence: Double
+    let anticipatoryFloorFraction: Double
+
+    var isActivelyAnticipating: Bool {
+        anticipatoryFloorFraction >= 0.05
+    }
+}
+
+/// Converts a statistically credible 30-second forecast into a bounded RPM
+/// floor. It never lowers the reactive PID or physical safety floor.
+enum ThermalTrajectoryPolicy {
+    static func assess(
+        currentTemperature: Double,
+        predictedTemperature30s: Double?,
+        slopePerMinute: Double,
+        confidence: Double
+    ) -> ThermalTrajectoryAssessment {
+        let safeSlope = slopePerMinute.isFinite ? slopePerMinute : 0
+        let safeConfidence = confidence.isFinite ? min(max(confidence, 0), 1) : 0
+        guard currentTemperature.isFinite,
+              ThermalSignalPolicy.validTemperatureRange.contains(currentTemperature),
+              let predictedTemperature30s,
+              predictedTemperature30s.isFinite,
+              ThermalSignalPolicy.validTemperatureRange.contains(predictedTemperature30s),
+              safeConfidence >= 0.50,
+              safeSlope >= 0.35,
+              predictedTemperature30s >= currentTemperature + 0.20,
+              predictedTemperature30s >= 58 || safeSlope >= 1.5 else {
+            return ThermalTrajectoryAssessment(
+                predictedTemperature30s: predictedTemperature30s,
+                slopePerMinute: safeSlope,
+                confidence: safeConfidence,
+                anticipatoryFloorFraction: 0
+            )
         }
-        let slopePerMin = r.slopePerSecond * 60
-        switch slopePerMin {
-        case ...(-1.0):       return .cooling
-        case (-1.0)..<(0.5):  return .stable
-        case (0.5)..<(2.5):   return .rising
-        default:              return .rapidRising
-        }
+
+        let temperaturePressure = min(max((predictedTemperature30s - 55) / 35, 0), 1)
+        let slopePressure = min(max((safeSlope - 0.35) / 4.0, 0), 1)
+        let reliability = 0.45 + 0.55 * safeConfidence
+        let rawFloor = (0.12 + 0.48 * temperaturePressure + 0.20 * slopePressure) * reliability
+
+        return ThermalTrajectoryAssessment(
+            predictedTemperature30s: predictedTemperature30s,
+            slopePerMinute: safeSlope,
+            confidence: safeConfidence,
+            anticipatoryFloorFraction: min(max(rawFloor, 0), 0.80)
+        )
     }
 }
 
@@ -358,24 +492,13 @@ final class ThermalForecastService: ObservableObject {
     private(set) var trend: LinearRegressionForecaster.TrendStatus = .stable
     private(set) var r2: Double = 0
 
-    func update(history: [(date: Date, temperature: Double)]) {
-        let nextTrend = LinearRegressionForecaster.trend(history: history)
-        let next30 = LinearRegressionForecaster.predict(
-            history: history,
-            secondsAhead: 30
-        )
-        let next60 = LinearRegressionForecaster.predict(
-            history: history,
-            secondsAhead: 60
-        )?.predictedTemp
-        let nextWarning = LinearRegressionForecaster.secondsToThreshold(
-            history: history,
-            threshold: 75.0
-        )
-        let nextThrottle = LinearRegressionForecaster.secondsToThreshold(
-            history: history,
-            threshold: 92.0
-        )
+    func update(history: [(date: Date, temperature: Double)], now: Date = Date()) {
+        let prepared = LinearRegressionForecaster.prepare(history: history, now: now)
+        let nextTrend = prepared?.trend() ?? .stable
+        let next30 = prepared?.predict(secondsAhead: 30)
+        let next60 = prepared?.predict(secondsAhead: 60)?.predictedTemp
+        let nextWarning = prepared?.secondsToThreshold(75.0)
+        let nextThrottle = prepared?.secondsToThreshold(92.0)
 
         let nextSlope = (next30?.slopePerSecond ?? 0) * 60
         let nextR2 = next30?.r2 ?? 0
@@ -447,6 +570,10 @@ struct OnlineThermalRegressor: Codable, Sendable {
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let decodedWeights = try container.decodeIfPresent([Double].self, forKey: .weights) ?? []
+        guard decodedWeights.count == 9, decodedWeights.allSatisfy({ $0.isFinite && (-2...2).contains($0) }) else {
+            self = Self()
+            return
+        }
         if decodedWeights.count == 9, decodedWeights.allSatisfy(\.isFinite) {
             weights = decodedWeights.map { Self.clamp($0, to: -2...2) }
         }
@@ -463,6 +590,22 @@ struct OnlineThermalRegressor: Codable, Sendable {
         meanSignedError = signed.isFinite ? Self.clamp(signed, to: -1...1) : 0
         let last = try container.decodeIfPresent(Double.self, forKey: .lastAbsoluteError) ?? 0
         lastAbsoluteError = last.isFinite ? Self.clamp(last, to: 0...1) : 0
+        // Repairing invalid parameters must also remove their confidence and
+        // metrics. A reset model cannot inherit a million trusted observations.
+        let rawCount = try container.decodeIfPresent(Int.self, forKey: .sampleCount) ?? 0
+        guard (0...1_000_000).contains(rawCount),
+              decodedHist.isEmpty || (decodedHist.count == 9 && decodedHist.allSatisfy({ $0.isFinite && (0.001...1_000_000).contains($0) })),
+              decodedError.isFinite && (0...400).contains(decodedError),
+              absolute.isFinite && (0...20).contains(absolute),
+              signed.isFinite && (-20...20).contains(signed),
+              last.isFinite && (0...20).contains(last) else {
+            self = Self()
+            return
+        }
+        meanSquaredError = decodedError
+        meanAbsoluteError = absolute
+        meanSignedError = signed
+        lastAbsoluteError = last
     }
 
     func encode(to encoder: Encoder) throws {
@@ -537,6 +680,8 @@ struct OnlineThermalRegressor: Codable, Sendable {
     }
 
     mutating func train(features: [Double], observedPeakCelsius: Double) {
+        guard features.count == 9, features.allSatisfy({ $0.isFinite && abs($0) <= 1.1 }),
+              observedPeakCelsius.isFinite, (5...115).contains(observedPeakCelsius) else { return }
         let x = normalizedFeatures(features)
         repairWeightsIfNeeded()
 
@@ -563,7 +708,7 @@ struct OnlineThermalRegressor: Codable, Sendable {
             weights[index] = Self.clamp(weights[index] + adaptiveLR * gradient, to: -2...2)
         }
 
-        sampleCount += 1
+        sampleCount = min(sampleCount + 1, 1_000_000)
         let squaredError = error * error
         meanSquaredError += (squaredError - meanSquaredError) / Double(sampleCount)
         let absoluteError = abs(error)

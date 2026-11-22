@@ -1,30 +1,32 @@
 # Instalación de la Community Build
 
-Ventilador macOS **3.3.4 (build 334)** requiere un Mac con Apple Silicon y **macOS 27 Golden Gate**. Se distribuye gratuitamente con firma ad-hoc, sin certificado Developer ID ni notarización de Apple. macOS mostrará una advertencia la primera vez.
-Este documento describe el procedimiento normal de instalación y arranque para usuarios de Community Builds.
+Ventilador macOS **8.6.0 (build 860)** requiere un Mac con Apple Silicon y **macOS 27 Golden Gate**. La Community Build es gratuita, usa firma ad-hoc y requiere aprobación manual de Gatekeeper en el primer inicio.
 
 ## Instalación paso a paso
 
-1. Descarga `VentiladorMacOS-3.3.4-AppleSilicon.dmg` únicamente desde [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest).
-2. Abre Terminal y verifica la suma de comprobación del archivo descargado:
+1. Descarga el DMG y el archivo `SHA256SUMS.txt` de la misma publicación. [GitHub Releases](https://github.com/DIEGOV956/VentiladorMacOS/releases/latest)
+2. Comprueba la descarga desde la carpeta que contiene ambos archivos.
 
    ```bash
-   shasum -a 256 ~/Downloads/VentiladorMacOS-3.3.4-AppleSilicon.dmg
+   shasum -a 256 -c SHA256SUMS.txt
    ```
 
-   El resultado debe coincidir exactamente con `SHA256SUMS.txt` y con el valor publicado junto al release 3.3.4. El hash se publica fuera del DMG para que pueda verificarse antes de abrirlo.
+   Continúa cuando `VentiladorMacOS-8.6.0-AppleSilicon.dmg` aparezca con el estado `OK`.
 
-3. Abre el DMG y arrastra **Ventilador macOS** a **Aplicaciones**.
-4. Intenta abrir la app desde Aplicaciones.
-5. Si macOS la bloquea, abre **Ajustes del Sistema → Privacidad y seguridad**, busca el aviso de Ventilador macOS y pulsa **Abrir de todos modos**. Confirma **Abrir**.
+3. Si actualizas desde una versión anterior, selecciona **Automático**, espera la confirmación y elige **Salir** en el menú de Ventilador.
+4. Abre el DMG y arrastra **Ventilador macOS** a **Aplicaciones**. Finder te pedirá confirmar el reemplazo durante una actualización.
+5. Intenta abrir la app desde Aplicaciones.
+6. Si macOS la bloquea, abre **Ajustes del Sistema → Privacidad y seguridad**, busca el aviso de Ventilador macOS y pulsa **Abrir de todos modos**. Confirma **Abrir**.
 
-Si macOS no muestra esa opción y verificaste que el hash coincide, elimina únicamente la cuarentena de esta app:
+Si **Abrir de todos modos** no aparece, revisa el motivo del aviso en Privacidad y seguridad. [Guía de Apple](https://support.apple.com/es-es/102445)
 
-```sh
-xattr -dr com.apple.quarantine /Applications/VentiladorMacOS.app
-```
+## Primer arranque
 
-No ejecutes ese comando sobre otras aplicaciones ni sobre carpetas generales.
+La app permanece en la barra de menús, también al iniciar sesión. Pulsa su icono para consultar el estado y abrir el panel cuando lo necesites. Cambiar a **Automático** desde la barra no abre el panel: devuelve el control a macOS.
+
+La primera vez que abres el panel se ofrece un recorrido opcional de cinco pasos. Puedes omitirlo y repetirlo desde **Ayuda** o **Ajustes → Acerca de → Recorrido de bienvenida**. El selector de modos del recorrido es una demostración; no modifica los ventiladores.
+
+Al actualizar se conservan el aprendizaje y los perfiles locales. Los acentos anteriores Tomate y Borgoña se convierten en Rojo y Rosa, respectivamente.
 
 ## Control de ventiladores
 
@@ -33,6 +35,16 @@ El monitoreo funciona sin privilegios. Para habilitar el control:
 1. Revisa y acepta el acuerdo dentro de la app.
 2. Abre Ajustes y pulsa **Autorizar control**.
 3. Aprueba el servicio en macOS cuando se solicite.
+
+### Si después de actualizar macOS sigue pidiendo autorización
+
+macOS conserva el registro del daemon entre actualizaciones. Si la versión anterior tenía una firma o una ruta distinta, el registro puede quedar obsoleto aunque Ventilador aparezca activo en **Ítems de inicio**.
+
+1. Instala el DMG más reciente y reemplaza la app anterior desde **Aplicaciones**.
+2. Cierra y vuelve a abrir Ventilador macOS.
+3. En la app, pulsa **Autorizar control** una vez. Ventilador intenta renovar el registro obsoleto y reconectar el servicio.
+4. Si aparece **Pendiente en Ítems de inicio**, abre **Ajustes del Sistema → General → Ítems de inicio**, desactiva Ventilador macOS, vuelve a activarlo y regresa a la app.
+5. Si la app muestra un diagnóstico de registro, conserva ese texto para el paquete de soporte; no es necesario ejecutar comandos `launchctl` manualmente.
 
 El componente puede eliminarse desde Ajustes de Ventilador macOS. La app devuelve antes los ventiladores a Automático.
 

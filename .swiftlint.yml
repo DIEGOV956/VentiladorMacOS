@@ -1,0 +1,64 @@
+# Correctness and lifecycle checks apply to the entire app, helper, signer,
+# tests and Swift scripts. Formatting is handled separately by swift-format.
+included:
+  - Sources
+  - Tests
+  - Scripts
+  - Package.swift
+
+only_rules:
+  - blanket_disable_command
+  - class_delegate_protocol
+  - compiler_protocol_init
+  - discarded_notification_center_observer
+  - duplicate_conditions
+  - duplicate_enum_cases
+  - duplicated_key_in_dictionary_literal
+  - empty_xctest_method
+  - force_cast
+  - force_try
+  - identical_operands
+  - invalid_swiftlint_command
+  - self_in_property_initialization
+  - superfluous_disable_command
+  - unhandled_throwing_task
+  - unowned_variable_capture
+  - unused_setter_value
+  - weak_delegate
+
+blanket_disable_command:
+  severity: error
+class_delegate_protocol:
+  severity: error
+compiler_protocol_init:
+  severity: error
+discarded_notification_center_observer:
+  severity: error
+duplicate_conditions:
+  severity: error
+duplicate_enum_cases:
+  severity: error
+duplicated_key_in_dictionary_literal:
+  severity: error
+empty_xctest_method:
+  severity: error
+force_cast:
+  severity: error
+force_try:
+  severity: error
+identical_operands:
+  severity: error
+invalid_swiftlint_command:
+  severity: error
+self_in_property_initialization:
+  severity: error
+superfluous_disable_command:
+  severity: error
+unhandled_throwing_task:
+  severity: error
+unowned_variable_capture:
+  severity: error
+unused_setter_value:
+  severity: error
+weak_delegate:
+  severity: error

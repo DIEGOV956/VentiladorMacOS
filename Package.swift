@@ -8,10 +8,26 @@ let package = Package(
     ],
     products: [
         .executable(name: "VentiladorMacOS", targets: ["VentiladorMacOS"]),
+        .executable(name: "VentiladorWidgets", targets: ["VentiladorWidgets"]),
         .executable(name: "VentiladorSMCHelper", targets: ["VentiladorSMCHelper"]),
         .executable(name: "VentiladorUpdateSigner", targets: ["VentiladorUpdateSigner"])
     ],
     targets: [
+        .target(
+            name: "VentiladorAutomationCore",
+            path: "Sources/VentiladorAutomationCore",
+            linkerSettings: [.linkedFramework("AppIntents")]
+        ),
+        .executableTarget(
+            name: "VentiladorWidgets",
+            dependencies: ["VentiladorAutomationCore"],
+            path: "Sources/VentiladorWidgets",
+            swiftSettings: [.swiftLanguageMode(.v6), .unsafeFlags(["-application-extension"])],
+            linkerSettings: [
+                .linkedFramework("WidgetKit"), .linkedFramework("AppIntents"),
+                .unsafeFlags(["-Xlinker", "-application_extension"])
+            ]
+        ),
         // C module providing SMC data structures for IOKit communication
         .target(
             name: "CSMCBridge",
@@ -35,7 +51,7 @@ let package = Package(
         // Main SwiftUI application
         .executableTarget(
             name: "VentiladorMacOS",
-            dependencies: ["VentiladorSMCCore", "VentiladorXPCProtocol", "VentiladorUpdateCore"],
+            dependencies: ["VentiladorSMCCore", "VentiladorXPCProtocol", "VentiladorUpdateCore", "VentiladorAutomationCore"],
             path: "Sources/VentiladorMacOS",
             swiftSettings: [
                 .swiftLanguageMode(.v6)
@@ -47,7 +63,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "VentiladorSMCHelper",
-            dependencies: ["VentiladorSMCCore", "VentiladorXPCProtocol"],
+            dependencies: ["VentiladorSMCCore", "VentiladorXPCProtocol", "CSMCBridge"],
             path: "Sources/VentiladorSMCHelper",
             swiftSettings: [.swiftLanguageMode(.v6)],
             linkerSettings: [
@@ -64,7 +80,7 @@ let package = Package(
         ),
         .testTarget(
             name: "VentiladorMacOSTests",
-            dependencies: ["VentiladorMacOS", "VentiladorSMCCore", "VentiladorXPCProtocol", "VentiladorUpdateCore"],
+            dependencies: ["VentiladorMacOS", "VentiladorSMCCore", "VentiladorXPCProtocol", "VentiladorUpdateCore", "VentiladorAutomationCore"],
             path: "Tests/VentiladorMacOSTests"
         )
     ]

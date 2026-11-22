@@ -21,6 +21,7 @@ DerivedData/
 # Build outputs
 *.dmg
 *.log
+*.trace/
 build_error.log
 
 # Local release credentials and generated update artifacts
@@ -31,3 +32,9 @@ build_error.log
 *.cer
 *.mobileprovision
 VentiladorMacOS-update.json
+
+# Local developer telemetry and personal machine exports
+/Perfiles de Aprendizaje/*
+!/Perfiles de Aprendizaje/README.md
+scratch/
+Diccionario-Kichwa-Espanol

@@ -1,22 +1,24 @@
 # Publicación
 
-Esta guía corresponde a **Ventilador macOS 3.3.4 (build 334)**, construida el **21 de agosto de 2026** para Apple Silicon y macOS 27.
+Esta guía corresponde a **Ventilador macOS 8.6.0 (build 860)** para Apple Silicon. El empaquetado requiere el SDK de macOS 27.3 o posterior y usa macOS 27.0 como destino mínimo.
 
 ## Community Build gratuita
 
 El canal actual usa firma ad-hoc y no requiere una cuenta Apple Developer de pago:
 
 ```sh
-./test_stability.sh standard
+bash Scripts/check_quality.sh full
 ./build_dmg.sh
 ```
 
-El resultado es `VentiladorMacOS-3.3.4-AppleSilicon.dmg`. Antes de publicarlo:
+El empaquetado genera `VentiladorMacOS-8.6.0-AppleSilicon.dmg` y `SHA256SUMS.txt`. Comprueba ambos desde la misma carpeta.
 
 ```sh
-shasum -a 256 VentiladorMacOS-3.3.4-AppleSilicon.dmg
-hdiutil verify VentiladorMacOS-3.3.4-AppleSilicon.dmg
+shasum -a 256 -c SHA256SUMS.txt
+Scripts/verify_release.sh VentiladorMacOS-8.6.0-AppleSilicon.dmg 8.6.0 860
 ```
+
+El verificador comprueba en los binarios de la app, el helper y el widget que los tres declaren el mismo SDK, como mínimo 27.3, y que el destino mínimo sea 27.0. Durante el empaquetado también exige que el SDK declarado coincida con el seleccionado para compilar.
 
 Monta el DMG y verifica también la app incluida:
 
@@ -25,9 +27,17 @@ codesign --verify --deep --strict --verbose=2 /Volumes/VentiladorMacOS/Ventilado
 plutil -p /Volumes/VentiladorMacOS/VentiladorMacOS.app/Contents/Info.plist
 ```
 
-La página de descarga debe identificarlo como **Community Build sin notarizar**, incluir el SHA-256 y enlazar [INSTALL.md](INSTALL.md). La app no debe afirmar que Gatekeeper o Apple han validado el paquete.
+La página de descarga debe identificar el artefacto como **Community Build sin notarizar**, adjuntar `SHA256SUMS.txt` y enlazar [INSTALL.md](INSTALL.md).
 
 La Community Build deja deshabilitado el canal de actualización firmado porque no incorpora una identidad Developer ID. Las nuevas versiones se obtienen desde GitHub Releases.
+
+## Preparación de GitHub Releases
+
+1. Usa el commit verificado de la rama de publicación para la etiqueta `v8.6.0`. La rama debe partir de la historia pública y contener el código, las pruebas y los recursos revisados. Las copias de aprendizaje, los perfiles personales y las exportaciones de soporte deben quedar fuera de su árbol y su historial.
+2. Crea la publicación para esa etiqueta. Usa el apartado 8.6.0 del [registro de cambios](CHANGELOG.md) y adjunta el DMG y la suma de comprobación que pasaron la verificación.
+3. Para validar el control en macOS estable, prueba la instalación limpia o la actualización desde 3.3.4, la autorización del helper y el regreso a Automático tras reposo o pérdida de conexión. La validación local de esta compilación usa macOS 27.3 beta 2.
+
+Los controles nativos de WidgetKit solicitan Automático o Inteligente en la app y no presentan ventanas. Los enlaces URL externos conservan su revisión explícita. En la Community Build la telemetría compartida del widget sigue requiriendo una distribución Developer ID con App Group válido.
 
 ## Publicación opcional con Developer ID
 
@@ -41,7 +51,7 @@ NOTARY_PROFILE="ventilador-notary" \
 UPDATE_MANIFEST_URL="https://github.com/DIEGOV956/VentiladorMacOS/releases/latest/download/VentiladorMacOS-update.json" \
 UPDATE_PUBLIC_KEY_BASE64="CLAVE_PUBLICA_BASE64" \
 UPDATE_PRIVATE_KEY_PATH="/ruta/local/segura/update-ed25519.key" \
-UPDATE_DOWNLOAD_URL="https://github.com/DIEGOV956/VentiladorMacOS/releases/download/v3.3.4/VentiladorMacOS-3.3.4-AppleSilicon.dmg" \
+UPDATE_DOWNLOAD_URL="https://github.com/DIEGOV956/VentiladorMacOS/releases/download/v8.6.0/VentiladorMacOS-8.6.0-AppleSilicon.dmg" \
 ./build_dmg.sh
 ```
 

@@ -3,6 +3,101 @@
 
 import Foundation
 import SwiftUI
+import VentiladorXPCProtocol
+
+// MARK: - Thermal Source Binding & Quick Presets
+
+public enum FanThermalSourceBinding: String, Codable, CaseIterable, Sendable {
+    case hotspot = "hotspot"
+    case cpu = "cpu"
+    case gpu = "gpu"
+    case composite = "composite"
+
+    public var displayName: String {
+        switch self {
+        case .hotspot: return "Temperatura más alta (recomendado)".localized
+        case .cpu: return "Temperatura del procesador (CPU)".localized
+        case .gpu: return "Temperatura gráfica (GPU)".localized
+        case .composite: return "Temperatura general ponderada".localized
+        }
+    }
+
+    public var explanation: String {
+        switch self {
+        case .hotspot:
+            return "Responde a la lectura más alta disponible. Es la referencia recomendada para el uso diario.".localized
+        case .cpu:
+            return "Guía la respuesta con la temperatura del procesador. No selecciona núcleos ni asigna trabajo a la CPU. Si falta la lectura, usa la temperatura más alta disponible.".localized
+        case .gpu:
+            return "Guía la respuesta con la temperatura gráfica. No asigna trabajo a la GPU. Si falta la lectura, usa la temperatura más alta disponible.".localized
+        case .composite:
+            return "Combina varias temperaturas para suavizar la respuesta. Las protecciones siguen considerando los puntos más calientes.".localized
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .hotspot: return "flame.fill"
+        case .cpu: return "cpu"
+        case .gpu: return "square.stack.3d.up.fill"
+        case .composite: return "waveform.path.ecg"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .hotspot: return "Máxima".localized
+        case .cpu: return "CPU".localized
+        case .gpu: return "GPU".localized
+        case .composite: return "General".localized
+        }
+    }
+}
+
+public enum QuickCoolingPreset: String, CaseIterable, Identifiable, Sendable {
+    case silent = "silent"
+    case balanced = "balanced"
+    case maxPerformance = "maxPerformance"
+    case macOSAuto = "macOSAuto"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .silent: return "Silencioso".localized
+        case .balanced: return "Equilibrado".localized
+        case .maxPerformance: return "Máximo Rendimiento".localized
+        case .macOSAuto: return "Automático macOS".localized
+        }
+    }
+
+    public var shortName: String {
+        switch self {
+        case .silent: return "Silencioso".localized
+        case .balanced: return "Equilibrado".localized
+        case .maxPerformance: return "Máximo".localized
+        case .macOSAuto: return "Auto macOS".localized
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .silent: return "leaf.fill"
+        case .balanced: return "scalemass.fill"
+        case .maxPerformance: return "bolt.fill"
+        case .macOSAuto: return "apple.logo"
+        }
+    }
+
+    public var accentColor: Color {
+        switch self {
+        case .silent: return .teal
+        case .balanced: return .blue
+        case .maxPerformance: return .orange
+        case .macOSAuto: return .green
+        }
+    }
+}
 
 // MARK: - Fan Model
 
@@ -12,8 +107,35 @@ struct Fan: Identifiable, Sendable {
     var actualRPM: Double
     var minimumRPM: Double
     var maximumRPM: Double
+    /// Desired speed (the user's request in Manual). Thermal protection and
+    /// ramping affect commands separately without replacing this value.
     var targetRPM: Double?
     var mode: FanMode
+    var thermalSourceBinding: FanThermalSourceBinding
+
+    init(
+        id: Int,
+        name: String,
+        actualRPM: Double,
+        minimumRPM: Double,
+        maximumRPM: Double,
+        targetRPM: Double? = nil,
+        mode: FanMode,
+        thermalSourceBinding: FanThermalSourceBinding = .hotspot
+    ) {
+        self.id = id
+        self.name = name
+        self.actualRPM = actualRPM
+        self.minimumRPM = minimumRPM
+        self.maximumRPM = maximumRPM
+        self.targetRPM = targetRPM
+        self.mode = mode
+        self.thermalSourceBinding = thermalSourceBinding
+    }
+
+    var hasValidatedRPMRange: Bool {
+        FanRPMRangePolicy.isValid(minimumRPM: minimumRPM, maximumRPM: maximumRPM)
+    }
 
     /// Percentage of maximum speed (0.0 - 1.0)
     var speedPercentage: Double {
@@ -53,6 +175,45 @@ enum FanMode: String, Codable, Sendable {
     case manual = "manual"
 }
 
+/// Centralizes mode semantics so a new control path cannot accidentally omit
+/// Gamer from polling, lease renewal, persistence, or adaptive RPM writes.
+enum FanControlModePolicy {
+    static func requiresActiveControl(_ mode: FanMode) -> Bool {
+        mode != .auto
+    }
+
+    static func usesAdaptiveTarget(_ mode: FanMode) -> Bool {
+        mode == .smart || mode == .gamer
+    }
+}
+
+enum ManualRPMEntryPolicy {
+    static func validatedRPM(_ text: String, minimumRPM: Double, maximumRPM: Double) -> Double? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.allSatisfy({ $0.isASCII && $0.isNumber }),
+              let rpm = Double(trimmed), rpm.isFinite,
+              minimumRPM.isFinite, maximumRPM.isFinite,
+              minimumRPM >= 0, maximumRPM > minimumRPM,
+              rpm >= minimumRPM, rpm <= maximumRPM else { return nil }
+        return rpm
+    }
+}
+
+/// A fresh measured baseline avoids reapplying a stale pre-handoff target.
+/// Temperature protection still takes precedence over a gradual resumption.
+enum FanControlResumptionPolicy {
+    static func initialTarget(fan: Fan, controlTemperature: Double) -> Double? {
+        guard FanControlModePolicy.requiresActiveControl(fan.mode) else { return nil }
+        return FanTargetSafetyPolicy.protectedManualTarget(
+            requestedRPM: fan.controlBaselineRPM,
+            controlTemperature: controlTemperature,
+            minimumRPM: fan.minimumRPM,
+            maximumRPM: fan.maximumRPM
+        )
+    }
+}
+
 struct MenuBarTemperatureMetric: Identifiable, Equatable, Sendable {
     let category: SensorCategory
     let temperature: Double
@@ -64,6 +225,16 @@ enum MenuBarPresentationPolicy {
     private static let preferredCategoryOrder: [SensorCategory] = [
         .cpu, .gpu, .ssd, .battery, .memory, .ambient, .other
     ]
+
+    static func fanDisplayName(index: Int, totalFans: Int, fallbackName: String = "") -> String {
+        if totalFans <= 1 {
+            return "Ventilador".localized
+        }
+        if totalFans == 2 {
+            return index == 0 ? "Izquierdo".localized : "Derecho".localized
+        }
+        return String(format: "Ventilador %d".localized, index + 1)
+    }
 
     static func unifiedMode(in fans: [Fan]) -> FanMode? {
         guard let firstMode = fans.first?.mode,
@@ -124,7 +295,39 @@ enum MenuBarPresentationPolicy {
     }
 }
 
+// MARK: - Legacy Menu Bar Preferences
+
+enum MenuBarIconPreferences {
+    /// The menu bar now has one brand glyph. Remove the obsolete choices even
+    /// on installations that already ran the previous, versioned migration.
+    @MainActor
+    static func removeLegacyStyleSelection(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: "menuBarIconStyle")
+        defaults.removeObject(forKey: "menuBarOfficialIconMigrationVersion")
+    }
+}
+
 // MARK: - Temperature Sensor Model
+
+enum SensorReadingOrigin: String, Equatable, Sendable {
+    case smc, iohid, calculated, unknown
+
+    var displayName: String {
+        switch self {
+        case .smc: "SMC"
+        case .iohid: "IOHID"
+        case .calculated: "Calculado"
+        case .unknown: "Origen no identificado"
+        }
+    }
+
+    static func inferred(from id: String) -> Self {
+        if id.hasPrefix("COMPOSITE_") { return .calculated }
+        if id.hasPrefix("HID_") { return .iohid }
+        if id.utf8.count == 4, id.first == "T", id.utf8.allSatisfy({ (32...126).contains($0) }) { return .smc }
+        return .unknown
+    }
+}
 
 struct TemperatureSensor: Identifiable, Sendable {
     let id: String        // SMC key
@@ -133,21 +336,62 @@ struct TemperatureSensor: Identifiable, Sendable {
     var temperature: Double
     let icon: String      // SF Symbol name
 
-    /// Color based on temperature range
+    /// Transport provenance describes a data channel, not a unique physical
+    /// diode or an Apple-certified location for the component.
+    var origin: SensorReadingOrigin { .inferred(from: id) }
+    var isCalculated: Bool { origin == .calculated }
+    var isHardwareChannel: Bool { origin == .smc || origin == .iohid }
+
+    /// Indicator color based on temperature range; text uses temperatureTextColor(for:).
     var temperatureColor: Color {
-        switch temperature {
-        case ..<40:    return .blue
-        case 40..<55:  return .green
-        case 55..<70:  return .yellow
-        case 70..<85:  return .orange
-        case 85..<95:  return .red
-        default:       return .purple
-        }
+        SensorVisualPolicy.temperatureColor(for: temperature)
     }
 
     /// Formatted temperature string
     var formattedTemperature: String {
-        String(format: "%.1f°C", temperature)
+        guard temperature.isFinite else { return "—" }
+        return String(format: "%.1f°C", temperature)
+    }
+}
+
+public enum SensorVisualPolicy: Sendable {
+    public static var warningColor: Color {
+        .yellow.mix(with: .orange, by: 0.35)
+    }
+
+    public static var amberColor: Color {
+        .orange.mix(with: .yellow, by: 0.3)
+    }
+
+    /// Legible foreground colors with the same temperature bands as the indicators.
+    public static func temperatureTextColor(for temperature: Double) -> Color {
+        guard temperature.isFinite,
+              ThermalSignalPolicy.validTemperatureRange.contains(temperature) else {
+            return AppPalette.secondaryText
+        }
+        switch temperature {
+        case ..<40:    return AppPalette.coolText
+        case 40..<55:  return AppPalette.successText
+        case 55..<70:  return AppPalette.amberText
+        case 70..<85:  return AppPalette.warningText
+        case 85..<95:  return AppPalette.dangerText
+        default:       return AppPalette.criticalText
+        }
+    }
+
+    public static func temperatureColor(for temperature: Double) -> Color {
+        guard temperature.isFinite,
+              ThermalSignalPolicy.validTemperatureRange.contains(temperature) else {
+            return .secondary
+        }
+        switch temperature {
+        case ..<40:    return .blue
+        case 40..<55:  return .green
+        case 55..<70:  return warningColor
+        case 70..<85:  return .orange
+        case 85..<95:  return .red
+        default:       return .purple
+        }
     }
 }
 
@@ -175,7 +419,7 @@ enum SensorCategory: String, Codable, Sendable, CaseIterable {
     var systemImage: String {
         switch self {
         case .cpu: "cpu"
-        case .gpu: "personalhotspot"
+        case .gpu: "square.stack.3d.up.fill"
         case .ssd: "internaldrive"
         case .battery: "battery.100"
         case .memory: "memorychip"
@@ -255,6 +499,48 @@ enum ThermalSignalPolicy {
         case .battery, .ambient:
             return valid.reduce(0, +) / Double(valid.count)
         }
+    }
+}
+
+/// A manual fan target is only safe while the app continues receiving a real
+/// thermal signal. Fan RPM reads are intentionally excluded: a responsive fan
+/// key must never make an old temperature look fresh.
+enum ThermalTelemetryFreshnessPolicy {
+    static let maximumConsecutiveFailures = 3
+    static let maximumControlledAge: TimeInterval = 15
+
+    static func validTemperatureReadCount(_ values: [Double?]) -> Int {
+        values.compactMap { $0 }.filter {
+            $0.isFinite && ThermalSignalPolicy.validTemperatureRange.contains($0)
+        }.count
+    }
+
+    static func shouldEnterFailSafe(
+        hasControlledFans: Bool,
+        attemptedTemperatureReads: Int,
+        successfulTemperatureReads: Int,
+        consecutiveFailures: Int,
+        secondsSinceLastSuccess: TimeInterval
+    ) -> Bool {
+        hasControlledFans && isStale(
+            attemptedTemperatureReads: attemptedTemperatureReads,
+            successfulTemperatureReads: successfulTemperatureReads,
+            consecutiveFailures: consecutiveFailures,
+            secondsSinceLastSuccess: secondsSinceLastSuccess
+        )
+    }
+
+    static func isStale(
+        attemptedTemperatureReads: Int,
+        successfulTemperatureReads: Int,
+        consecutiveFailures: Int,
+        secondsSinceLastSuccess: TimeInterval
+    ) -> Bool {
+        guard attemptedTemperatureReads > 0,
+              successfulTemperatureReads == 0 else { return false }
+        return consecutiveFailures >= maximumConsecutiveFailures ||
+            !secondsSinceLastSuccess.isFinite ||
+            secondsSinceLastSuccess >= maximumControlledAge
     }
 }
 
@@ -354,6 +640,25 @@ struct HistoricalThermalContext: Equatable, Sendable {
     let peakTemperature: Double
     let percentile95: Double
     let riskScore: Double
+    let sampleCount: Int
+    let observedDuration: TimeInterval
+    let confidence: Double
+
+    init(
+        peakTemperature: Double,
+        percentile95: Double,
+        riskScore: Double,
+        sampleCount: Int = 0,
+        observedDuration: TimeInterval = 0,
+        confidence: Double = 0
+    ) {
+        self.peakTemperature = peakTemperature
+        self.percentile95 = percentile95
+        self.riskScore = riskScore
+        self.sampleCount = sampleCount
+        self.observedDuration = observedDuration
+        self.confidence = confidence
+    }
 
     static let empty = HistoricalThermalContext(
         peakTemperature: 0,
@@ -445,16 +750,39 @@ extension Double {
         if self.isNaN || self.isInfinite {
             return 0
         }
-        if self > Double(Int.max) { return Int.max }
-        if self < Double(Int.min) { return Int.min }
+        // Int.max rounds up to 2^63 as Double; equality is already outside
+        // the representable Int range on a 64-bit Mac.
+        if self >= Double(Int.max) { return Int.max }
+        if self <= Double(Int.min) { return Int.min }
         return Int(self)
     }
+}
 
-    var safeDouble: Double {
-        if self.isNaN || self.isInfinite {
-            return 0.0
-        }
-        return self
+// MARK: - Thermal History Retention
+
+/// Live SMC samples cover a short, high-resolution window. The dashboard's
+/// persisted samples cover every selectable history range, including seven
+/// days; pruning them with the live window would discard the loaded history
+/// on the first new sample after launch.
+enum ThermalHistoryRetentionPolicy {
+    static let liveWindow: TimeInterval = 15 * 60
+    static let dashboardWindow: TimeInterval = 7 * 24 * 60 * 60
+
+    static func liveCutoff(now: Date) -> Date {
+        now.addingTimeInterval(-liveWindow)
+    }
+
+    static func dashboardCutoff(now: Date) -> Date {
+        now.addingTimeInterval(-dashboardWindow)
+    }
+
+    static func trimDashboardHistory<Point>(
+        _ history: inout [Point],
+        timestamp: KeyPath<Point, Date>,
+        now: Date
+    ) {
+        let cutoff = dashboardCutoff(now: now)
+        history.removeAll { $0[keyPath: timestamp] < cutoff }
     }
 }
 
@@ -473,7 +801,6 @@ public struct PollingPolicy: Sendable {
     public static let sleepingInterval: TimeInterval = 15.0
     public static let lowPowerSleepingInterval: TimeInterval = 20.0
     public static let allowedForegroundInterval: ClosedRange<TimeInterval> = 2.0...10.0
-    public static let historyRetention: TimeInterval = 15 * 60.0
     public static let reconnectionInterval: TimeInterval = 30.0
 
     public static func dynamicInterval(
@@ -484,7 +811,7 @@ public struct PollingPolicy: Sendable {
         hasControlledFans: Bool,
         isLowPowerModeEnabled: Bool,
         isBatteryPowered: Bool,
-        isCharging: Bool,
+        isOnExternalPower: Bool,
         heavyProcessDetected: Bool,
         configuredForegroundInterval: Double?
     ) -> TimeInterval {
@@ -517,7 +844,7 @@ public struct PollingPolicy: Sendable {
         } else if isLowPowerModeEnabled {
             // Low Power Mode active: throttle to maximum energy savings
             return lowPowerBackgroundInterval
-        } else if isBatteryPowered && !isCharging {
+        } else if isBatteryPowered && !isOnExternalPower {
             // On battery and idle: throttle to 8.0s to preserve battery life
             return batteryBackgroundInterval
         } else if heavyProcessDetected {
@@ -561,10 +888,38 @@ public struct SensorPollingPolicy: Sendable {
 }
 
 public struct ProcessMonitoringPolicy: Sendable {
-    public static func interval(isPresentationActive: Bool, isBatteryPowered: Bool) -> TimeInterval {
+    public static func interval(
+        isPresentationActive: Bool,
+        isBatteryPowered: Bool,
+        hasTranslationLayer: Bool = false
+    ) -> TimeInterval {
         if isPresentationActive { return 8 }
+        if hasTranslationLayer { return 8 }
         if isBatteryPowered { return 45 }
         return 20
+    }
+}
+
+/// Prevents an instantiated but hidden SwiftUI window from keeping a display
+/// link alive. A suppressed `Window` scene can retain and update its view tree,
+/// so every continuous effect must also depend on real dashboard activity.
+enum DashboardAnimationPolicy {
+    static func allowsLiveAnimation(
+        isDashboardActive: Bool,
+        reduceMotionEnabled: Bool
+    ) -> Bool {
+        isDashboardActive && !reduceMotionEnabled
+    }
+
+    static func shouldPulseLearningIndicator(
+        isDashboardActive: Bool,
+        isObserving: Bool,
+        reduceMotionEnabled: Bool
+    ) -> Bool {
+        isObserving && allowsLiveAnimation(
+            isDashboardActive: isDashboardActive,
+            reduceMotionEnabled: reduceMotionEnabled
+        )
     }
 }
 
@@ -602,5 +957,122 @@ enum PersistentHistorySamplingPolicy {
             return controlledInterval
         }
         return normalInterval
+    }
+}
+
+// MARK: - Native Hardware & Battery Telemetry
+
+public enum BatteryHealthSource: String, Equatable, Sendable {
+    case macOS
+    case rawEstimate
+    case unavailable
+}
+
+public struct BatteryHealthTelemetry: Equatable, Sendable {
+    public let cycleCount: Int?
+    public let designCycleCount: Int?
+    public let rawMaxCapacity: Int?      // mAh
+    public let designCapacity: Int?      // mAh
+    public let nominalCapacity: Int?     // mAh
+    public let healthPercentage: Double? // 0.0 - 100.0%
+    public let healthSource: BatteryHealthSource
+    public let temperature: Double?      // °C
+    public let isAvailable: Bool
+    public let aiEstimatedRemainingMonths: Int?
+    public let aiThermalStressRating: String?
+
+    public init(
+        cycleCount: Int? = nil,
+        designCycleCount: Int? = nil,
+        rawMaxCapacity: Int? = nil,
+        designCapacity: Int? = nil,
+        nominalCapacity: Int? = nil,
+        healthPercentage: Double? = nil,
+        healthSource: BatteryHealthSource = .unavailable,
+        temperature: Double? = nil,
+        isAvailable: Bool = false,
+        aiEstimatedRemainingMonths: Int? = nil,
+        aiThermalStressRating: String? = nil
+    ) {
+        self.cycleCount = cycleCount
+        self.designCycleCount = designCycleCount
+        self.rawMaxCapacity = rawMaxCapacity
+        self.designCapacity = designCapacity
+        self.nominalCapacity = nominalCapacity
+        self.healthPercentage = healthPercentage
+        self.healthSource = healthSource
+        self.temperature = temperature
+        self.isAvailable = isAvailable
+        self.aiEstimatedRemainingMonths = aiEstimatedRemainingMonths
+        self.aiThermalStressRating = aiThermalStressRating
+    }
+
+    public var healthSourceDescription: String {
+        switch healthSource {
+        case .macOS:
+            return "Capacidad máxima informada por macOS."
+        case .rawEstimate:
+            return "Estimación de capacidad medida frente a diseño; puede diferir de la capacidad máxima de macOS."
+        case .unavailable:
+            return "La capacidad máxima de macOS no está disponible."
+        }
+    }
+}
+
+// MARK: - Fan Response Observation
+
+public enum FanTestOutcome: String, Equatable, Sendable {
+    case responseObserved
+    case rotationObserved
+    case inconclusive
+    case commandRejected
+}
+
+public struct FanTestResult: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let name: String
+    public let baselineRPM: Int
+    public let targetRPM: Int
+    public let peakRPM: Int
+    public let tachometerWorking: Bool
+    public let statusMessage: String
+    public let accelerationRateRPMPerSec: Double?
+    public let mechanicalHealthScore: Double?
+    public let aiAssessment: String?
+    public let outcome: FanTestOutcome
+    public let sampleCount: Int
+    public let measurementDuration: TimeInterval
+    public let isSimulated: Bool
+
+    public init(
+        id: Int,
+        name: String,
+        baselineRPM: Int,
+        targetRPM: Int,
+        peakRPM: Int,
+        tachometerWorking: Bool,
+        statusMessage: String,
+        accelerationRateRPMPerSec: Double? = nil,
+        mechanicalHealthScore: Double? = nil,
+        aiAssessment: String? = nil,
+        outcome: FanTestOutcome? = nil,
+        sampleCount: Int = 0,
+        measurementDuration: TimeInterval = 0,
+        isSimulated: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.baselineRPM = baselineRPM
+        self.targetRPM = targetRPM
+        self.peakRPM = peakRPM
+        self.tachometerWorking = tachometerWorking
+        self.statusMessage = statusMessage
+        self.accelerationRateRPMPerSec = accelerationRateRPMPerSec
+        self.mechanicalHealthScore = mechanicalHealthScore
+        self.aiAssessment = aiAssessment
+        self.outcome = outcome ?? (tachometerWorking ? .responseObserved : .inconclusive)
+        self.sampleCount = sampleCount
+        self.measurementDuration = measurementDuration
+        self.isSimulated = isSimulated
     }
 }
