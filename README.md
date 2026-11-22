@@ -76,21 +76,6 @@ Las 25 capturas de la sesión muestran el panel, los ajustes y el recorrido de b
 
 </details>
 
-<details>
-<summary>Vista previa del instalador y conceptos de diseño</summary>
-
-La primera imagen ilustra la instalación con el DMG. Las otras tres son conceptos de interfaz con datos de ejemplo.
-
-| Instalador | Concepto Bento |
-|---|---|
-| [![Vista previa del instalador de Ventilador macOS](Assets/Screenshots/vista-previa-instalador.png)](Assets/Screenshots/vista-previa-instalador.png) | [![Concepto de panel térmico Bento](Assets/Screenshots/concepto-panel-bento.png)](Assets/Screenshots/concepto-panel-bento.png) |
-
-| Concepto de mapa térmico | Concepto de panel con efecto vidrio |
-|---|---|
-| [![Concepto de mapa térmico](Assets/Screenshots/concepto-mapa-termico.png)](Assets/Screenshots/concepto-mapa-termico.png) | [![Concepto de panel con efecto vidrio](Assets/Screenshots/concepto-panel-vidrio.png)](Assets/Screenshots/concepto-panel-vidrio.png) |
-
-</details>
-
 ## Compatibilidad
 
 La versión 8.6.0 se compila para **Apple Silicon arm64** y requiere **macOS 27 Golden Gate**.
